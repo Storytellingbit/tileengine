@@ -1,0 +1,2458 @@
+package tileengine
+
+import (
+	"fmt"
+	"math/rand"
+	"sort"
+	"time"
+)
+
+const (
+	FeatureCity      = "city"
+	FeatureRoad      = "road"
+	FeatureMonastery = "monastery"
+	FeatureField     = "field"
+	FeatureBlank     = "blank"
+	MaxPlayers       = 5
+)
+
+type GameConfig struct {
+	MaxPlayers          int    `json:"maxPlayers"`
+	MeeplesPerPlayer    int    `json:"meeplesPerPlayer"`
+	TileLookahead       int    `json:"tileLookahead"`
+	ShowValidPlacements bool   `json:"showValidPlacements"`
+	TileCatalogID       string `json:"tileCatalogId,omitempty"`
+	// Scoring sets the points; nil means DefaultScoringRules.
+	Scoring *ScoringRules `json:"scoring,omitempty"`
+}
+
+// ScoringRules is how many points each feature is worth. "Open" values apply
+// at the end of the game to features that were never finished.
+type ScoringRules struct {
+	CityTile          int `json:"cityTile"`          // finished city, per tile
+	CityShield        int `json:"cityShield"`        // finished city, per shield
+	OpenCityTile      int `json:"openCityTile"`      // unfinished city, per tile
+	OpenCityShield    int `json:"openCityShield"`    // unfinished city, per shield
+	RoadTile          int `json:"roadTile"`          // finished road, per tile
+	OpenRoadTile      int `json:"openRoadTile"`      // unfinished road, per tile
+	Monastery         int `json:"monastery"`         // finished monastery (all 8 neighbours filled)
+	OpenMonasteryTile int `json:"openMonasteryTile"` // unfinished monastery, per tile in its 3x3 square
+	FieldCity         int `json:"fieldCity"`         // field, per finished city it touches
+}
+
+// DefaultScoringRules are the usual values for this family of games.
+func DefaultScoringRules() ScoringRules {
+	return ScoringRules{
+		CityTile: 2, CityShield: 2,
+		OpenCityTile: 1, OpenCityShield: 1,
+		RoadTile: 1, OpenRoadTile: 1,
+		Monastery: 9, OpenMonasteryTile: 1,
+		FieldCity: 3,
+	}
+}
+
+// scoring is the rules this game uses.
+func (gb *GameBoard) scoring() ScoringRules {
+	if gb.Config.Scoring != nil {
+		return *gb.Config.Scoring
+	}
+	return DefaultScoringRules()
+}
+
+func DefaultGameConfig() GameConfig {
+	return GameConfig{
+		MaxPlayers:          5,
+		MeeplesPerPlayer:    7,
+		TileLookahead:       1,
+		ShowValidPlacements: false,
+		TileCatalogID:       StarterCatalogID,
+	}
+}
+
+type Feature string
+
+type BonusType string
+
+const (
+	BonusNone   BonusType = ""
+	BonusShield BonusType = "shield"
+)
+
+// ZoneBonus is a bonus (e.g. shield) on a zone, with its own position.
+// When present, X and Y are in 0-100 (same convention as FeatureZone).
+type ZoneBonus struct {
+	Type BonusType `json:"type"`
+	X    float64   `json:"x"`
+	Y    float64   `json:"y"`
+}
+
+const (
+	North  = "N"
+	East   = "E"
+	South  = "S"
+	West   = "W"
+	Center = "C"
+)
+
+type TileID string
+
+type Direction string
+
+var Opposite = map[Direction]Direction{
+	North: South,
+	East:  West,
+	South: North,
+	West:  East,
+}
+
+type EdgeSegment string
+
+const (
+	// Full edges
+	NorthFull EdgeSegment = "NorthFull"
+	EastFull  EdgeSegment = "EastFull"
+	SouthFull EdgeSegment = "SouthFull"
+	WestFull  EdgeSegment = "WestFull"
+
+	// North edge segments
+	NorthWest EdgeSegment = "NorthWest"
+	NorthMid  EdgeSegment = "NorthMid"
+	NorthEast EdgeSegment = "NorthEast"
+
+	// East edge segments
+	EastNorth EdgeSegment = "EastNorth"
+	EastMid   EdgeSegment = "EastMid"
+	EastSouth EdgeSegment = "EastSouth"
+
+	// South edge segments
+	SouthEast EdgeSegment = "SouthEast"
+	SouthMid  EdgeSegment = "SouthMid"
+	SouthWest EdgeSegment = "SouthWest"
+
+	// West edge segments
+	WestNorth EdgeSegment = "WestNorth"
+	WestMid   EdgeSegment = "WestMid"
+	WestSouth EdgeSegment = "WestSouth"
+)
+
+var OppositeSegments = map[EdgeSegment]EdgeSegment{
+	NorthFull: SouthFull,
+	EastFull:  WestFull,
+	SouthFull: NorthFull,
+	WestFull:  EastFull,
+	NorthWest: SouthWest,
+	NorthMid:  SouthMid,
+	NorthEast: SouthEast,
+	EastNorth: WestNorth,
+	EastMid:   WestMid,
+	EastSouth: WestSouth,
+	SouthEast: NorthEast,
+	SouthMid:  NorthMid,
+	SouthWest: NorthWest,
+	WestNorth: EastNorth,
+	WestMid:   EastMid,
+	WestSouth: EastSouth,
+}
+
+var edgeSegmentToDirection = map[EdgeSegment]Direction{
+	// North edges
+	NorthFull: North,
+	NorthWest: North,
+	NorthMid:  North,
+	NorthEast: North,
+	// East edges
+	EastFull:  East,
+	EastNorth: East,
+	EastMid:   East,
+	EastSouth: East,
+	// South edges
+	SouthFull: South,
+	SouthWest: South,
+	SouthMid:  South,
+	SouthEast: South,
+	// West edges
+	WestFull:  West,
+	WestNorth: West,
+	WestMid:   West,
+	WestSouth: West,
+}
+
+func (es EdgeSegment) BaseDirection() Direction {
+	return edgeSegmentToDirection[es]
+}
+
+func RotateSegment(seg EdgeSegment, degrees int) EdgeSegment {
+	rotation := (degrees%360 + 360) % 360
+	if rotation == 0 {
+		return seg
+	}
+
+	switch rotation {
+	case 90:
+		switch seg {
+		case NorthFull:
+			return EastFull
+		case EastFull:
+			return SouthFull
+		case SouthFull:
+			return WestFull
+		case WestFull:
+			return NorthFull
+		case NorthWest:
+			return EastNorth
+		case NorthMid:
+			return EastMid
+		case NorthEast:
+			return EastSouth
+		case EastNorth:
+			return SouthEast
+		case EastMid:
+			return SouthMid
+		case EastSouth:
+			return SouthWest
+		case SouthEast:
+			return WestSouth
+		case SouthMid:
+			return WestMid
+		case SouthWest:
+			return WestNorth
+		case WestNorth:
+			return NorthEast
+		case WestMid:
+			return NorthMid
+		case WestSouth:
+			return NorthWest
+		}
+	case 180:
+		switch seg {
+		case NorthFull:
+			return SouthFull
+		case EastFull:
+			return WestFull
+		case SouthFull:
+			return NorthFull
+		case WestFull:
+			return EastFull
+		case NorthWest:
+			return SouthEast
+		case NorthMid:
+			return SouthMid
+		case NorthEast:
+			return SouthWest
+		case EastNorth:
+			return WestSouth
+		case EastMid:
+			return WestMid
+		case EastSouth:
+			return WestNorth
+		case SouthEast:
+			return NorthWest
+		case SouthMid:
+			return NorthMid
+		case SouthWest:
+			return NorthEast
+		case WestNorth:
+			return EastSouth
+		case WestMid:
+			return EastMid
+		case WestSouth:
+			return EastNorth
+		}
+	case 270:
+		switch seg {
+		case NorthFull:
+			return WestFull
+		case EastFull:
+			return NorthFull
+		case SouthFull:
+			return EastFull
+		case WestFull:
+			return SouthFull
+		case NorthWest:
+			return WestSouth
+		case NorthMid:
+			return WestMid
+		case NorthEast:
+			return WestNorth
+		case EastNorth:
+			return NorthWest
+		case EastMid:
+			return NorthMid
+		case EastSouth:
+			return NorthEast
+		case SouthEast:
+			return EastNorth
+		case SouthMid:
+			return EastMid
+		case SouthWest:
+			return EastSouth
+		case WestNorth:
+			return SouthWest
+		case WestMid:
+			return SouthMid
+		case WestSouth:
+			return SouthEast
+		}
+	}
+	return seg
+}
+
+type Coord struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+}
+
+func (c Coord) Neighbors() map[Direction]Coord {
+	return map[Direction]Coord{
+		North: {c.X, c.Y + 1},
+		East:  {c.X + 1, c.Y},
+		South: {c.X, c.Y - 1},
+		West:  {c.X - 1, c.Y},
+	}
+}
+
+func CoordKey(c Coord) string {
+	return fmt.Sprintf("%d,%d", c.X, c.Y)
+}
+
+// ValidPlacement represents a valid placement position for a tile with its valid rotations
+type ValidPlacement struct {
+	Coord     Coord `json:"coord"`
+	Rotations []int `json:"rotations"` // Valid rotation angles [0, 90, 180, 270]
+}
+
+type FeatureZone struct {
+	Type   Feature       `json:"type"`
+	Edges  []EdgeSegment `json:"edges"`
+	Center bool          `json:"center"`
+	Bonus  *ZoneBonus    `json:"bonus,omitempty"` // nil = no bonus; when set, has type and position
+	X      float64       `json:"x"`               // X coordinate as percentage (0-100), 0 is left edge (meeple)
+	Y      float64       `json:"y"`               // Y coordinate as percentage (0-100), 0 is bottom edge (meeple)
+}
+
+type Meeple struct {
+	PlayerID  string `json:"playerId"`
+	ZoneIndex int    `json:"zoneIndex"`
+	Coord     Coord  `json:"coord"`
+	Type      string `json:"type"`
+	Active    bool   `json:"active"`
+}
+
+type Tile struct {
+	ID       string        `json:"id"`
+	Zones    []FeatureZone `json:"zones"`
+	Rotation int           `json:"rotation"`
+	Bonus    BonusType     `json:"bonus"`
+	Count    int           `json:"-"`
+}
+
+type PlacedTile struct {
+	Coord    Coord  `json:"coord"`
+	Tile     Tile   `json:"tile"`
+	PlacedBy string `json:"placedBy,omitempty"`
+}
+
+type PlayerType string
+
+const (
+	PlayerTypeHuman PlayerType = "human"
+)
+
+type Player struct {
+	ID          string     `json:"id"`
+	Name        string     `json:"name"`
+	Type        PlayerType `json:"type"`
+	Color       string     `json:"color"`
+	InGameScore int        `json:"inGameScore"` // Accumulates during gameplay
+	TotalScore  int        `json:"totalScore"`  // InGameScore + end-game points
+	Meeples     int        `json:"meeples"`
+	TileRack    []Tile     `json:"tileRack"`
+}
+
+type TurnPhase string
+
+const (
+	PhaseDraw   TurnPhase = "draw"
+	PhasePlace  TurnPhase = "place"
+	PhaseMeeple TurnPhase = "meeple"
+	PhaseScore  TurnPhase = "score"
+	PhaseEnd    TurnPhase = "end"
+)
+
+type Turn struct {
+	PlayerID string    `json:"playerId"`
+	Phase    TurnPhase `json:"phase"`
+}
+
+type GameState string
+
+const (
+	GameStateWaiting  GameState = "waiting"
+	GameStatePlaying  GameState = "playing"
+	GameStateFinished GameState = "finished"
+)
+
+type GameBoard struct {
+	State                 GameState                   `json:"state"`
+	Tiles                 []PlacedTile                `json:"tiles"`
+	Meeples               []*Meeple                   `json:"meeples"`
+	Players               map[string]*Player          `json:"players"`
+	Turn                  Turn                        `json:"turn"`
+	Order                 []string                    `json:"order"`
+	Index                 int                         `json:"index"`
+	tileMap               map[string]PlacedTile       `json:"-"`
+	DrawPile              []string                    `json:"drawPile"`
+	ScoredFeatures        map[string]bool             `json:"-"`
+	CreatorID             string                      `json:"creatorId"`
+	CreatorName           string                      `json:"creatorName,omitempty"` // set when creator leaves player slot so they can rejoin with same name
+	Config                GameConfig                  `json:"config"`
+	LastPlacedTile        *Coord                      `json:"lastPlacedTile"`
+	TurnStartTime         *time.Time                  `json:"turnStartTime,omitempty"`
+	Winners               []string                    `json:"winners,omitempty"`
+	TileCatalog           map[string]Tile             `json:"-"` // Injected dependency, not serialized
+	ValidPlacements       map[string][]ValidPlacement `json:"validPlacements,omitempty"`
+	ValidMeeplePlacements []int                       `json:"validMeeplePlacements,omitempty"`
+	rng                   *rand.Rand                  `json:"-"` // Optional RNG for deterministic testing
+}
+
+// FeatureGroup represents a single connected feature (e.g., a city or road)
+type FeatureGroup struct {
+	ID       string  // unique identifier for the feature
+	Type     Feature // city, road, etc.
+	Zones    []FeatureZoneCoord
+	Meeples  []*Meeple
+	Complete bool
+}
+
+// FeatureZoneCoord identifies a specific zone on a specific tile
+// (e.g., zone index 0 at coordinate (0,0))
+type FeatureZoneCoord struct {
+	Coord     Coord
+	ZoneIndex int
+	TileID    TileID
+}
+
+// FeatureMap holds all identified feature groups on the board
+type FeatureMap map[string]*FeatureGroup
+
+// ScoringEvent interface - all scoring events implement this
+type ScoringEvent interface {
+	GetPlayerID() string
+	GetPlayerName() string
+	GetPoints() int
+	GetFeatureType() string // Returns 'completed_city', 'incomplete_road', 'field', etc.
+	GetFeatureZones() []FeatureZoneCoord
+	GetMeepleCoord() Coord
+	GetMeepleZoneIndex() int
+	isScoringEvent() // private method to seal interface
+}
+
+// Completed feature events
+type CompletedCityScoringEvent struct {
+	PlayerID        string
+	PlayerName      string
+	Points          int
+	FeatureZones    []FeatureZoneCoord
+	MeepleCoord     Coord
+	MeepleZoneIndex int
+}
+
+func (c *CompletedCityScoringEvent) GetPlayerID() string                 { return c.PlayerID }
+func (c *CompletedCityScoringEvent) GetPlayerName() string               { return c.PlayerName }
+func (c *CompletedCityScoringEvent) GetPoints() int                      { return c.Points }
+func (c *CompletedCityScoringEvent) GetFeatureType() string              { return "completed_city" }
+func (c *CompletedCityScoringEvent) GetFeatureZones() []FeatureZoneCoord { return c.FeatureZones }
+func (c *CompletedCityScoringEvent) GetMeepleCoord() Coord               { return c.MeepleCoord }
+func (c *CompletedCityScoringEvent) GetMeepleZoneIndex() int             { return c.MeepleZoneIndex }
+func (c *CompletedCityScoringEvent) isScoringEvent()                     {}
+
+type CompletedRoadScoringEvent struct {
+	PlayerID        string
+	PlayerName      string
+	Points          int
+	FeatureZones    []FeatureZoneCoord
+	MeepleCoord     Coord
+	MeepleZoneIndex int
+}
+
+func (r *CompletedRoadScoringEvent) GetPlayerID() string                 { return r.PlayerID }
+func (r *CompletedRoadScoringEvent) GetPlayerName() string               { return r.PlayerName }
+func (r *CompletedRoadScoringEvent) GetPoints() int                      { return r.Points }
+func (r *CompletedRoadScoringEvent) GetFeatureType() string              { return "completed_road" }
+func (r *CompletedRoadScoringEvent) GetFeatureZones() []FeatureZoneCoord { return r.FeatureZones }
+func (r *CompletedRoadScoringEvent) GetMeepleCoord() Coord               { return r.MeepleCoord }
+func (r *CompletedRoadScoringEvent) GetMeepleZoneIndex() int             { return r.MeepleZoneIndex }
+func (r *CompletedRoadScoringEvent) isScoringEvent()                     {}
+
+type CompletedMonasteryScoringEvent struct {
+	PlayerID        string
+	PlayerName      string
+	Points          int
+	FeatureZones    []FeatureZoneCoord
+	MeepleCoord     Coord
+	MeepleZoneIndex int
+}
+
+func (m *CompletedMonasteryScoringEvent) GetPlayerID() string                 { return m.PlayerID }
+func (m *CompletedMonasteryScoringEvent) GetPlayerName() string               { return m.PlayerName }
+func (m *CompletedMonasteryScoringEvent) GetPoints() int                      { return m.Points }
+func (m *CompletedMonasteryScoringEvent) GetFeatureType() string              { return "completed_monastery" }
+func (m *CompletedMonasteryScoringEvent) GetFeatureZones() []FeatureZoneCoord { return m.FeatureZones }
+func (m *CompletedMonasteryScoringEvent) GetMeepleCoord() Coord               { return m.MeepleCoord }
+func (m *CompletedMonasteryScoringEvent) GetMeepleZoneIndex() int             { return m.MeepleZoneIndex }
+func (m *CompletedMonasteryScoringEvent) isScoringEvent()                     {}
+
+// Incomplete feature events (end-game)
+type IncompleteCityScoringEvent struct {
+	PlayerID        string
+	PlayerName      string
+	Points          int
+	FeatureZones    []FeatureZoneCoord
+	MeepleCoord     Coord
+	MeepleZoneIndex int
+}
+
+func (c *IncompleteCityScoringEvent) GetPlayerID() string                 { return c.PlayerID }
+func (c *IncompleteCityScoringEvent) GetPlayerName() string               { return c.PlayerName }
+func (c *IncompleteCityScoringEvent) GetPoints() int                      { return c.Points }
+func (c *IncompleteCityScoringEvent) GetFeatureType() string              { return "incomplete_city" }
+func (c *IncompleteCityScoringEvent) GetFeatureZones() []FeatureZoneCoord { return c.FeatureZones }
+func (c *IncompleteCityScoringEvent) GetMeepleCoord() Coord               { return c.MeepleCoord }
+func (c *IncompleteCityScoringEvent) GetMeepleZoneIndex() int             { return c.MeepleZoneIndex }
+func (c *IncompleteCityScoringEvent) isScoringEvent()                     {}
+
+type IncompleteRoadScoringEvent struct {
+	PlayerID        string
+	PlayerName      string
+	Points          int
+	FeatureZones    []FeatureZoneCoord
+	MeepleCoord     Coord
+	MeepleZoneIndex int
+}
+
+func (r *IncompleteRoadScoringEvent) GetPlayerID() string                 { return r.PlayerID }
+func (r *IncompleteRoadScoringEvent) GetPlayerName() string               { return r.PlayerName }
+func (r *IncompleteRoadScoringEvent) GetPoints() int                      { return r.Points }
+func (r *IncompleteRoadScoringEvent) GetFeatureType() string              { return "incomplete_road" }
+func (r *IncompleteRoadScoringEvent) GetFeatureZones() []FeatureZoneCoord { return r.FeatureZones }
+func (r *IncompleteRoadScoringEvent) GetMeepleCoord() Coord               { return r.MeepleCoord }
+func (r *IncompleteRoadScoringEvent) GetMeepleZoneIndex() int             { return r.MeepleZoneIndex }
+func (r *IncompleteRoadScoringEvent) isScoringEvent()                     {}
+
+type IncompleteMonasteryScoringEvent struct {
+	PlayerID        string
+	PlayerName      string
+	Points          int
+	FeatureZones    []FeatureZoneCoord
+	MeepleCoord     Coord
+	MeepleZoneIndex int
+}
+
+func (m *IncompleteMonasteryScoringEvent) GetPlayerID() string                 { return m.PlayerID }
+func (m *IncompleteMonasteryScoringEvent) GetPlayerName() string               { return m.PlayerName }
+func (m *IncompleteMonasteryScoringEvent) GetPoints() int                      { return m.Points }
+func (m *IncompleteMonasteryScoringEvent) GetFeatureType() string              { return "incomplete_monastery" }
+func (m *IncompleteMonasteryScoringEvent) GetFeatureZones() []FeatureZoneCoord { return m.FeatureZones }
+func (m *IncompleteMonasteryScoringEvent) GetMeepleCoord() Coord               { return m.MeepleCoord }
+func (m *IncompleteMonasteryScoringEvent) GetMeepleZoneIndex() int             { return m.MeepleZoneIndex }
+func (m *IncompleteMonasteryScoringEvent) isScoringEvent()                     {}
+
+// Field event (only at end-game)
+type FieldScoringEvent struct {
+	PlayerID        string
+	PlayerName      string
+	Points          int
+	FeatureZones    []FeatureZoneCoord
+	TouchedCities   []*FeatureGroup
+	MeepleCoord     Coord
+	MeepleZoneIndex int
+}
+
+func (f *FieldScoringEvent) GetPlayerID() string                 { return f.PlayerID }
+func (f *FieldScoringEvent) GetPlayerName() string               { return f.PlayerName }
+func (f *FieldScoringEvent) GetPoints() int                      { return f.Points }
+func (f *FieldScoringEvent) GetFeatureType() string              { return "field" }
+func (f *FieldScoringEvent) GetFeatureZones() []FeatureZoneCoord { return f.FeatureZones }
+func (f *FieldScoringEvent) GetMeepleCoord() Coord               { return f.MeepleCoord }
+func (f *FieldScoringEvent) GetMeepleZoneIndex() int             { return f.MeepleZoneIndex }
+func (f *FieldScoringEvent) isScoringEvent()                     {}
+
+// RebuildFeatureMap scans the board and builds up connected features
+func (gb *GameBoard) RebuildFeatureMap() FeatureMap {
+	featureMap := make(FeatureMap)
+	seen := make(map[string]bool)
+
+	for _, placed := range gb.Tiles {
+		for zoneIndex, zone := range placed.Tile.Zones {
+			zk := zoneKey(placed.Coord, zoneIndex)
+			if seen[zk] {
+				continue
+			}
+			group, visited := gb.exploreFeature(placed.Coord, zone, zoneIndex)
+			for _, v := range visited {
+				seen[v] = true
+			}
+			featureMap[group.ID] = group
+		}
+	}
+	return featureMap
+}
+
+// exploreFeature performs a flood fill from the starting zone to collect connected zones
+func (gb *GameBoard) exploreFeature(start Coord, startZone FeatureZone, startZoneIndex int) (*FeatureGroup, []string) {
+	id := fmt.Sprintf("feature-%s-%d", CoordKey(start), startZoneIndex)
+	group := &FeatureGroup{
+		ID:      id,
+		Type:    startZone.Type,
+		Zones:   []FeatureZoneCoord{},
+		Meeples: []*Meeple{},
+	}
+
+	// Get the start tile to get its TileID
+	startPlacedTile, ok := gb.TileAt(start)
+	startTileID := TileID("")
+	if ok {
+		startTileID = TileID(startPlacedTile.Tile.ID)
+	}
+
+	visited := []string{}
+	stack := []FeatureZoneCoord{{Coord: start, ZoneIndex: startZoneIndex, TileID: startTileID}}
+
+	for len(stack) > 0 {
+		n := len(stack) - 1
+		current := stack[n]
+		stack = stack[:n]
+
+		key := zoneKey(current.Coord, current.ZoneIndex)
+		alreadySeen := false
+		for _, v := range visited {
+			if v == key {
+				alreadySeen = true
+				break
+			}
+		}
+		if alreadySeen {
+			continue
+		}
+		visited = append(visited, key)
+		group.Zones = append(group.Zones, current)
+
+		// Get current zone details from the tile
+		placedTile, ok := gb.TileAt(current.Coord)
+		if !ok {
+			continue
+		}
+		if current.ZoneIndex >= len(placedTile.Tile.Zones) {
+			continue
+		}
+		currentZone := placedTile.Tile.Zones[current.ZoneIndex]
+
+		// Explore all neighboring tiles across matching edges
+		for _, segment := range currentZone.Edges {
+			neighborCoord := current.Coord.Neighbors()[segment.BaseDirection()]
+			neighborPlacedTile, exists := gb.TileAt(neighborCoord)
+
+			if !exists {
+				continue
+			}
+
+			oppositeSegment := OppositeSegments[segment]
+			for neighborZoneIndex, neighborZone := range neighborPlacedTile.Tile.Zones {
+				if neighborZone.Type != currentZone.Type {
+					continue
+				}
+				for _, edge := range neighborZone.Edges {
+					if edge == oppositeSegment {
+						stack = append(stack, FeatureZoneCoord{
+							Coord:     neighborCoord,
+							ZoneIndex: neighborZoneIndex,
+							TileID:    TileID(neighborPlacedTile.Tile.ID),
+						})
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// Collect any active meeples in this group
+	for _, m := range gb.Meeples {
+		if !m.Active {
+			continue
+		}
+		for _, z := range group.Zones {
+			if m.Coord == z.Coord && m.ZoneIndex == z.ZoneIndex {
+				group.Meeples = append(group.Meeples, m)
+				break
+			}
+		}
+	}
+
+	return group, visited
+}
+
+func NewGameBoard(creatorID string) *GameBoard {
+	return NewGameBoardWithConfig(creatorID, DefaultGameConfig())
+}
+
+// PlayerColors is the palette AddPlayer hands out, in order. Replace it, or
+// set Player.Color yourself after adding a player.
+var PlayerColors = []string{
+	"#B13A2E", // red
+	"#6E8A5C", // green
+	"#4C648C", // blue
+	"#8B6FAF", // purple
+	"#7C7166", // grey
+}
+
+// nextUnusedColor returns the first color from PlayerColors not already used by any player.
+// Used so a player who leaves and rejoins never duplicates a color.
+func (gb *GameBoard) nextUnusedColor() string {
+	used := make(map[string]bool)
+	for _, p := range gb.Players {
+		if p != nil && p.Color != "" {
+			used[p.Color] = true
+		}
+	}
+	for _, c := range PlayerColors {
+		if !used[c] {
+			return c
+		}
+	}
+	// fallback if more players than colors
+	return PlayerColors[len(gb.Players)%len(PlayerColors)]
+}
+
+func NewGameBoardWithConfig(creatorID string, config GameConfig) *GameBoard {
+	// Look up catalog from registry
+	catalogID := config.TileCatalogID
+	if catalogID == "" {
+		panic("TileCatalogID is required in GameConfig")
+	}
+
+	catalogInfo := MustGetTileCatalog(catalogID)
+	catalog := catalogInfo.Tiles
+
+	tileIDs := make([]string, 0, len(catalog))
+	for id, tile := range catalog {
+		count := tile.Count
+		if count <= 0 {
+			count = 1
+		}
+		for i := 0; i < count; i++ {
+			tileIDs = append(tileIDs, id)
+		}
+	}
+	rand.Shuffle(len(tileIDs), func(i, j int) {
+		tileIDs[i], tileIDs[j] = tileIDs[j], tileIDs[i]
+	})
+
+	return &GameBoard{
+		State:          GameStateWaiting,
+		tileMap:        make(map[string]PlacedTile),
+		Tiles:          []PlacedTile{},
+		Meeples:        []*Meeple{},
+		Players:        make(map[string]*Player),
+		Turn:           Turn{Phase: PhaseDraw},
+		Order:          []string{},
+		Index:          0,
+		DrawPile:       tileIDs,
+		ScoredFeatures: make(map[string]bool),
+		CreatorID:      creatorID,
+		Config:         config,
+		TileCatalog:    catalog,
+	}
+}
+
+// DrawTile draws a tile from the draw pile
+func (gb *GameBoard) DrawTile() error {
+	if len(gb.DrawPile) == 0 {
+		return fmt.Errorf("no more tiles to draw")
+	}
+	tileID := gb.DrawPile[0]
+	gb.DrawPile = gb.DrawPile[1:]
+	_, ok := gb.TileCatalog[tileID]
+	if !ok {
+		return fmt.Errorf("tile ID not found: %s", tileID)
+	}
+	return nil
+}
+
+// PopulateTileRacks fills all players' tile racks up to the configured lookahead amount
+// using a round-robin distribution (like dealing cards) to ensure fair allocation
+func (gb *GameBoard) PopulateTileRacks() {
+	if len(gb.Players) == 0 || len(gb.DrawPile) == 0 {
+		return
+	}
+
+	targetSize := gb.Config.TileLookahead
+	playerIDs := gb.Order // Use Order to ensure consistent player ordering
+
+	// Round-robin distribution: give each player one tile at a time
+	// until all players have targetSize tiles
+	for currentRound := 0; currentRound < targetSize && len(gb.DrawPile) > 0; currentRound++ {
+		for _, playerID := range playerIDs {
+			player, exists := gb.Players[playerID]
+			if !exists {
+				continue
+			}
+
+			// Only add a tile if this player doesn't have enough yet
+			if len(player.TileRack) < targetSize && len(gb.DrawPile) > 0 {
+				tileID := gb.DrawPile[0]
+				tile, ok := gb.TileCatalog[tileID]
+				if !ok {
+					break
+				}
+				gb.DrawPile = gb.DrawPile[1:]
+				player.TileRack = append(player.TileRack, tile)
+			}
+		}
+	}
+}
+
+// FillPlayerTileRack ensures a player's tile rack has the configured number of tiles
+func (gb *GameBoard) FillPlayerTileRack(playerID string) {
+	player, exists := gb.Players[playerID]
+	if !exists {
+		return
+	}
+
+	targetSize := gb.Config.TileLookahead
+	currentSize := len(player.TileRack)
+
+	// Fill up to target size
+	for currentSize < targetSize && len(gb.DrawPile) > 0 {
+		tileID := gb.DrawPile[0]
+		tile, ok := gb.TileCatalog[tileID]
+		if !ok {
+			break
+		}
+		gb.DrawPile = gb.DrawPile[1:]
+		player.TileRack = append(player.TileRack, tile)
+		currentSize++
+	}
+}
+
+// RemoveTileFromRack removes a specific tile from a player's rack and refills it
+func (gb *GameBoard) RemoveTileFromRack(playerID string, tileID string) error {
+	player, exists := gb.Players[playerID]
+	if !exists {
+		return fmt.Errorf("player not found: %s", playerID)
+	}
+
+	// Find and remove the tile
+	found := false
+	for i, tile := range player.TileRack {
+		if tile.ID == tileID {
+			// Remove tile from rack
+			player.TileRack = append(player.TileRack[:i], player.TileRack[i+1:]...)
+			found = true
+			break
+		}
+	}
+
+	if !found {
+		return fmt.Errorf("tile not found in player's rack: %s", tileID)
+	}
+
+	// Refill the rack
+	gb.FillPlayerTileRack(playerID)
+	return nil
+}
+
+func (gb *GameBoard) AddPlayer(id, name string) error {
+	if gb.State != GameStateWaiting {
+		return fmt.Errorf("cannot join a game that has already begun")
+	}
+	if len(gb.Players) >= gb.Config.MaxPlayers {
+		return fmt.Errorf("game is full (maximum %d players)", gb.Config.MaxPlayers)
+	}
+	if _, exists := gb.Players[id]; exists {
+		return fmt.Errorf("player already exists")
+	}
+
+	// Assign first unused color so a rejoining player never duplicates
+	color := gb.nextUnusedColor()
+
+	// Create the player with assigned color
+	player := &Player{
+		ID:          id,
+		Name:        name,
+		Type:        PlayerTypeHuman,
+		Color:       color,
+		InGameScore: 0,
+		TotalScore:  0,
+		Meeples:     gb.Config.MeeplesPerPlayer,
+		TileRack:    []Tile{},
+	}
+
+	gb.Players[id] = player
+	gb.Order = append(gb.Order, id)
+	// Don't sort - players should go in join order, with creator first
+	if gb.Turn.PlayerID == "" {
+		gb.Turn.PlayerID = gb.Order[0]
+	}
+	return nil
+}
+
+func (gb *GameBoard) RemovePlayer(playerID string) error {
+	if gb.State != GameStateWaiting {
+		return fmt.Errorf("cannot remove players from a game that has already begun")
+	}
+	if playerID == gb.CreatorID {
+		return fmt.Errorf("cannot remove the game creator")
+	}
+	if _, exists := gb.Players[playerID]; !exists {
+		return fmt.Errorf("player not found")
+	}
+
+	// Remove from Players map
+	delete(gb.Players, playerID)
+
+	// Remove from Order slice
+	newOrder := make([]string, 0, len(gb.Order))
+	for _, id := range gb.Order {
+		if id != playerID {
+			newOrder = append(newOrder, id)
+		}
+	}
+	gb.Order = newOrder
+
+	// Update Index if necessary (if removed player was before current index)
+	// Note: this shouldn't happen in waiting state, but handle it anyway
+	if gb.Index >= len(gb.Order) {
+		gb.Index = 0
+	}
+
+	// Update Turn.PlayerID if it was the removed player
+	if gb.Turn.PlayerID == playerID {
+		if len(gb.Order) > 0 {
+			gb.Turn.PlayerID = gb.Order[0]
+		} else {
+			gb.Turn.PlayerID = ""
+		}
+	}
+
+	return nil
+}
+
+// CreatorLeavePlayerSlot removes the creator from the player list (they become an observer)
+// but keeps CreatorID so they retain ownership. Stores CreatorName for rejoin.
+func (gb *GameBoard) CreatorLeavePlayerSlot() error {
+	if gb.State != GameStateWaiting {
+		return fmt.Errorf("cannot remove players from a game that has already begun")
+	}
+	if _, exists := gb.Players[gb.CreatorID]; !exists {
+		return fmt.Errorf("creator is not in the player list")
+	}
+	gb.CreatorName = gb.Players[gb.CreatorID].Name
+	playerID := gb.CreatorID
+
+	// Remove from Players map
+	delete(gb.Players, playerID)
+
+	// Remove from Order slice
+	newOrder := make([]string, 0, len(gb.Order))
+	for _, id := range gb.Order {
+		if id != playerID {
+			newOrder = append(newOrder, id)
+		}
+	}
+	gb.Order = newOrder
+
+	if gb.Index >= len(gb.Order) {
+		gb.Index = 0
+	}
+
+	if gb.Turn.PlayerID == playerID {
+		if len(gb.Order) > 0 {
+			gb.Turn.PlayerID = gb.Order[0]
+		} else {
+			gb.Turn.PlayerID = ""
+		}
+	}
+
+	return nil
+}
+
+// CreatorRejoinAsPlayer adds the creator back to the player list using stored CreatorName.
+func (gb *GameBoard) CreatorRejoinAsPlayer() error {
+	if gb.State != GameStateWaiting {
+		return fmt.Errorf("cannot rejoin a game that has already begun")
+	}
+	if _, exists := gb.Players[gb.CreatorID]; exists {
+		return fmt.Errorf("creator is already a player")
+	}
+	if gb.CreatorName == "" {
+		return fmt.Errorf("no stored creator name; cannot rejoin")
+	}
+	if len(gb.Players) >= gb.Config.MaxPlayers {
+		return fmt.Errorf("game is full (maximum %d players)", gb.Config.MaxPlayers)
+	}
+
+	// Assign first unused color so we never duplicate when creator rejoins
+	color := gb.nextUnusedColor()
+
+	player := &Player{
+		ID:          gb.CreatorID,
+		Name:        gb.CreatorName,
+		Type:        PlayerTypeHuman,
+		Color:       color,
+		InGameScore: 0,
+		TotalScore:  0,
+		Meeples:     gb.Config.MeeplesPerPlayer,
+		TileRack:    []Tile{},
+	}
+
+	gb.Players[gb.CreatorID] = player
+	gb.Order = append(gb.Order, gb.CreatorID)
+	if gb.Turn.PlayerID == "" {
+		gb.Turn.PlayerID = gb.Order[0]
+	}
+	gb.CreatorName = ""
+	return nil
+}
+
+func (gb *GameBoard) TileAt(c Coord) (PlacedTile, bool) {
+	placed, ok := gb.tileMap[CoordKey(c)]
+	return placed, ok
+}
+
+func zoneKey(coord Coord, zoneIndex int) string {
+	return fmt.Sprintf("%d@%s", zoneIndex, CoordKey(coord))
+}
+
+func (gb *GameBoard) CanPlaceTileAt(coord Coord, tile Tile) error {
+	key := CoordKey(coord)
+	if _, exists := gb.tileMap[key]; exists {
+		return fmt.Errorf("tile already placed at %v", coord)
+	}
+	if len(gb.tileMap) > 0 {
+		hasNeighbor := false
+		for dir, neighborCoord := range coord.Neighbors() {
+			if neighborTile, ok := gb.tileMap[CoordKey(neighborCoord)]; ok {
+				hasNeighbor = true
+
+				ourSegments := tile.SegmentsOnDirection(dir)
+				theirSegments := neighborTile.Tile.SegmentsOnDirection(Opposite[dir])
+
+				if !segmentMapsMatch(ourSegments, theirSegments) {
+					return fmt.Errorf("edge segment mismatch at %v", dir)
+				}
+			}
+		}
+		if !hasNeighbor {
+			return fmt.Errorf("tile must be adjacent to existing tiles")
+		}
+	}
+	if gb.Turn.Phase != PhasePlace {
+		return fmt.Errorf("cannot place tile during phase: %s", gb.Turn.Phase)
+	}
+	return nil
+}
+
+func (t *Tile) SegmentsOnDirection(dir Direction) map[EdgeSegment]Feature {
+	segmentMap := make(map[EdgeSegment]Feature)
+	for _, zone := range t.Zones {
+		for _, seg := range zone.Edges {
+			if seg.BaseDirection() == dir {
+				segmentMap[seg] = zone.Type
+			}
+		}
+	}
+	return segmentMap
+}
+
+func segmentMapsMatch(ourMap, theirMap map[EdgeSegment]Feature) bool {
+	// Check that each of our segments has a matching opposite segment
+	for ourSeg, ourFeature := range ourMap {
+		oppositeSeg := OppositeSegments[ourSeg]
+		theirFeature, exists := theirMap[oppositeSeg]
+		if !exists || theirFeature != ourFeature {
+			return false
+		}
+	}
+
+	// Check the reverse - all their segments must match ours
+	for theirSeg := range theirMap {
+		ourSeg := OppositeSegments[theirSeg]
+		if _, exists := ourMap[ourSeg]; !exists {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (gb *GameBoard) CanStart() bool {
+	return gb.State == GameStateWaiting && len(gb.Players) >= 2
+}
+
+func (gb *GameBoard) IsPlayersTurn(playerID string) bool {
+	return gb.Turn.PlayerID == playerID
+}
+
+func (gb *GameBoard) CanPlaceMeepleAt(playerID string, coord Coord, zoneIndex int) error {
+	if !gb.IsPlayersTurn(playerID) {
+		return fmt.Errorf("not your turn")
+	}
+	if gb.Turn.Phase != PhaseMeeple {
+		return fmt.Errorf("not in meeple phase")
+	}
+
+	player, ok := gb.Players[playerID]
+	if !ok {
+		return fmt.Errorf("invalid player ID")
+	}
+	if player.Meeples <= 0 {
+		return fmt.Errorf("no meeples left")
+	}
+
+	tile, exists := gb.tileMap[CoordKey(coord)]
+	if !exists {
+		return fmt.Errorf("no tile at given coordinate")
+	}
+
+	if zoneIndex < 0 || zoneIndex >= len(tile.Tile.Zones) {
+		return fmt.Errorf("zone index %d does not exist on tile", zoneIndex)
+	}
+
+	// Only allow meeple placement on the last placed tile
+	if gb.LastPlacedTile == nil || *gb.LastPlacedTile != coord {
+		return fmt.Errorf("can only place meeples on the tile just placed")
+	}
+
+	// Check if there's already a meeple on this specific tile and zone
+	for _, m := range gb.Meeples {
+		if m.Active && m.Coord == coord && m.ZoneIndex == zoneIndex {
+			return fmt.Errorf("zone already has a meeple")
+		}
+	}
+
+	// Check if the connected feature network already has a meeple
+	featureMap := gb.RebuildFeatureMap()
+	targetZone := tile.Tile.Zones[zoneIndex]
+
+	// Find the feature group that contains this specific zone
+	targetZoneKey := zoneKey(coord, zoneIndex)
+	for _, group := range featureMap {
+		if group.Type != targetZone.Type {
+			continue
+		}
+
+		// Check if this zone is part of this feature group
+		isPartOfGroup := false
+		for _, zoneCoord := range group.Zones {
+			if zoneKey(zoneCoord.Coord, zoneCoord.ZoneIndex) == targetZoneKey {
+				isPartOfGroup = true
+				break
+			}
+		}
+
+		// If this zone is part of a feature group that already has meeples, reject placement
+		if isPartOfGroup && len(group.Meeples) > 0 {
+			return fmt.Errorf("feature already has a meeple")
+		}
+	}
+
+	return nil
+}
+
+// AreAllTileRacksEmpty checks if all players have empty tile racks
+func (gb *GameBoard) AreAllTileRacksEmpty() bool {
+	for _, player := range gb.Players {
+		if len(player.TileRack) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (gb *GameBoard) AdvanceTurn() []ScoringEvent {
+	switch gb.Turn.Phase {
+	case PhaseDraw:
+		gb.Turn.Phase = PhasePlace
+		// Calculate valid placements when entering place phase
+		gb.ValidPlacements = gb.GetValidPlacementsForPlayer()
+	case PhasePlace:
+		gb.Turn.Phase = PhaseMeeple
+		// Clear valid placements when leaving place phase
+		gb.ValidPlacements = nil
+		// Calculate valid meeple placements when entering meeple phase
+		gb.ValidMeeplePlacements = gb.GetValidMeeplePlacementsForPlayer()
+	case PhaseMeeple:
+		gb.Turn.Phase = PhaseScore
+		// Clear valid meeple placements when leaving meeple phase
+		gb.ValidMeeplePlacements = nil
+	case PhaseScore:
+		gb.Turn.Phase = PhaseEnd
+	case PhaseEnd:
+		// Check if game should end when all players' tile racks are empty
+		if gb.State == GameStatePlaying && gb.AreAllTileRacksEmpty() {
+			return gb.EndGame() // Return end-game scoring events
+		}
+
+		// Move to next player
+		gb.Index = (gb.Index + 1) % len(gb.Order)
+		gb.Turn.PlayerID = gb.Order[gb.Index]
+		gb.Turn.Phase = PhaseDraw
+	}
+	return nil // No scoring events in normal turn advancement
+}
+
+func (gb *GameBoard) PlaceTile(coord Coord, tile Tile) error {
+	if gb.Turn.Phase != PhasePlace {
+		return fmt.Errorf("cannot place tile during phase: %s", gb.Turn.Phase)
+	}
+
+	if gb.State == GameStateFinished {
+		return fmt.Errorf("cannot place tile in finished game")
+	}
+
+	// Apply validations for properly started games
+	if gb.State == GameStatePlaying && len(gb.Order) > 0 && len(gb.Players) > 0 {
+		if !gb.IsPlayersTurn(gb.Turn.PlayerID) {
+			return fmt.Errorf("not your turn")
+		}
+
+		if err := gb.CanPlaceTileAt(coord, tile); err != nil {
+			return err
+		}
+
+		// Remove tile from player's rack if they have tiles
+		player := gb.Players[gb.Turn.PlayerID]
+		if len(player.TileRack) > 0 {
+			if err := gb.RemoveTileFromRack(gb.Turn.PlayerID, tile.ID); err != nil {
+				return fmt.Errorf("tile not available in your rack: %v", err)
+			}
+		}
+	}
+
+	key := CoordKey(coord)
+	if _, exists := gb.tileMap[key]; exists {
+		return fmt.Errorf("tile already exists at %v", coord)
+	}
+	placed := PlacedTile{Coord: coord, Tile: tile, PlacedBy: gb.Turn.PlayerID}
+	gb.tileMap[key] = placed
+	gb.Tiles = append(gb.Tiles, placed)
+
+	// Track the last placed tile for meeple placement
+	gb.LastPlacedTile = &coord
+
+	_ = gb.AdvanceTurn() // Ignore any end-game scoring events here
+	return nil
+}
+
+// EndTurn finishes the current player's turn once their tile is down,
+// whether or not they placed a meeple: it scores any features the turn
+// finished, then passes play to the next player (straight to their place
+// phase) or, when every rack is empty, ends the game.
+//
+// scored holds this turn's scoring; final holds the end-of-game scoring and
+// is only set on the turn that ends the game.
+func (gb *GameBoard) EndTurn() (scored, final []ScoringEvent, err error) {
+	if gb.State != GameStatePlaying {
+		return nil, nil, fmt.Errorf("game is not in progress")
+	}
+	if gb.Turn.Phase != PhaseMeeple && gb.Turn.Phase != PhaseScore {
+		return nil, nil, fmt.Errorf("cannot end turn during phase: %s (place a tile first)", gb.Turn.Phase)
+	}
+	gb.ValidMeeplePlacements = nil
+	scored = gb.ScoreCompletedFeatures()
+	gb.Turn.Phase = PhaseEnd
+	final = gb.AdvanceTurn()
+	if gb.State == GameStatePlaying {
+		gb.AdvanceTurn() // draw -> place
+	}
+	return scored, final, nil
+}
+
+func (gb *GameBoard) PlaceMeeple(coord Coord, zoneIndex int, playerID string) error {
+	if err := gb.CanPlaceMeepleAt(playerID, coord, zoneIndex); err != nil {
+		return err
+	}
+	gb.Meeples = append(gb.Meeples, &Meeple{
+		PlayerID:  playerID,
+		ZoneIndex: zoneIndex,
+		Coord:     coord,
+		Type:      "default",
+		Active:    true,
+	})
+	gb.Players[playerID].Meeples--
+
+	// Clear the last placed tile since meeple phase is complete
+	gb.LastPlacedTile = nil
+
+	// Move to score phase - turn advancement will be handled by AutoAdvanceTurn()
+	gb.Turn.Phase = PhaseScore
+	return nil
+}
+
+// DiscardTile discards a specific tile from the player's rack and replaces it with a new one from the draw pile
+// Only allowed if the player has no valid placements available
+func (gb *GameBoard) DiscardTile(playerID string, tileID string) error {
+	if !gb.IsPlayersTurn(playerID) {
+		return fmt.Errorf("not your turn")
+	}
+
+	if gb.Turn.Phase != PhasePlace {
+		return fmt.Errorf("can only discard tiles during place phase")
+	}
+
+	if gb.State == GameStateFinished {
+		return fmt.Errorf("cannot discard tile in finished game")
+	}
+
+	player, exists := gb.Players[playerID]
+	if !exists {
+		return fmt.Errorf("player not found")
+	}
+
+	// Check if player has any valid placements - refuse to discard if they do
+	validPlacements := gb.GetValidPlacementsForPlayer()
+	if len(validPlacements) > 0 {
+		return fmt.Errorf("cannot discard tile when valid placements are available")
+	}
+
+	// Check if the tile exists in the player's rack
+	tileIndex := -1
+	for i, tile := range player.TileRack {
+		if tile.ID == tileID {
+			tileIndex = i
+			break
+		}
+	}
+
+	if tileIndex == -1 {
+		return fmt.Errorf("tile not found in player's rack")
+	}
+
+	// Remove the tile from rack
+	player.TileRack = append(player.TileRack[:tileIndex], player.TileRack[tileIndex+1:]...)
+	gb.Players[playerID] = player
+
+	// Draw a new tile to replace it (if draw pile has tiles)
+	if len(gb.DrawPile) > 0 {
+		gb.FillPlayerTileRack(playerID)
+	}
+
+	// Recalculate valid placements after discarding (in case new tile is playable)
+	gb.ValidPlacements = gb.GetValidPlacementsForPlayer()
+
+	return nil
+}
+
+func (t Tile) Rotated(degrees int) Tile {
+	rotation := (degrees%360 + 360) % 360
+	if rotation == 0 {
+		return t
+	}
+	rotated := t
+	rotated.Rotation = rotation
+	rotated.Zones = make([]FeatureZone, len(t.Zones))
+
+	for i, zone := range t.Zones {
+		newZone := zone
+		newZone.Edges = make([]EdgeSegment, len(zone.Edges))
+		for j, seg := range zone.Edges {
+			newZone.Edges[j] = RotateSegment(seg, rotation)
+		}
+		// Keep zone X,Y and Bonus X,Y in unrotated (catalog) space; a renderer
+		// rotates the whole tile container so positions are correct without rotating coords here.
+		if zone.Bonus != nil {
+			newZone.Bonus = &ZoneBonus{
+				Type: zone.Bonus.Type,
+				X:    zone.Bonus.X,
+				Y:    zone.Bonus.Y,
+			}
+		}
+		rotated.Zones[i] = newZone
+	}
+
+	return rotated
+}
+
+func (gb *GameBoard) GetTiles() []PlacedTile {
+	return gb.Tiles
+}
+
+func (gb *GameBoard) GameStateResponse() *GameBoard {
+	return &GameBoard{
+		State:                 gb.State,
+		Tiles:                 gb.Tiles,
+		Meeples:               gb.Meeples,
+		Players:               gb.Players,
+		Turn:                  gb.Turn,
+		Order:                 gb.Order,
+		Index:                 gb.Index,
+		DrawPile:              gb.DrawPile,
+		CreatorID:             gb.CreatorID,
+		Config:                gb.Config,
+		LastPlacedTile:        gb.LastPlacedTile,
+		TurnStartTime:         gb.TurnStartTime,
+		Winners:               gb.GetWinners(),
+		ValidPlacements:       gb.ValidPlacements,
+		ValidMeeplePlacements: gb.ValidMeeplePlacements,
+	}
+}
+
+// GameStateDelta is a compact representation of a game state change.
+// Instead of storing the entire board (which grows linearly with tiles),
+// it stores only what changed: the new tile/meeple, plus small fields
+// that change every turn. A client reconstructs full state by
+// accumulating placedTile entries onto a base state.
+type GameStateDelta struct {
+	IsDelta            bool               `json:"_isDelta"`
+	PlacedTile         *PlacedTile        `json:"placedTile,omitempty"`
+	PlacedMeeple       *Meeple            `json:"placedMeeple,omitempty"`
+	Meeples            []*Meeple          `json:"meeples"`                      // Full meeples (DB storage only, stripped in API response)
+	DeactivatedMeeples []int              `json:"deactivatedMeeples,omitempty"` // Indices of meeples deactivated this turn (API wire format)
+	Players            map[string]*Player `json:"players"`
+	Turn               Turn               `json:"turn"`
+	State              GameState          `json:"state"`
+	Index              int                `json:"index"`
+	LastPlacedTile     *Coord             `json:"lastPlacedTile"`
+	Winners            []string           `json:"winners,omitempty"`
+	TurnStartTime      *time.Time         `json:"turnStartTime,omitempty"`
+}
+
+// NewGameStateDelta creates a compact delta for replay storage.
+// Tiles array is omitted (63% of full state) - the FE accumulates tiles
+// from PlacedTile deltas. DrawPile, ValidPlacements, Config, Order, and
+// CreatorID are also omitted (not needed for replay rendering).
+func (gb *GameBoard) NewGameStateDelta(actionType string) *GameStateDelta {
+	delta := &GameStateDelta{
+		IsDelta:        true,
+		Meeples:        gb.Meeples,
+		Players:        gb.Players,
+		Turn:           gb.Turn,
+		State:          gb.State,
+		Index:          gb.Index,
+		LastPlacedTile: gb.LastPlacedTile,
+		Winners:        gb.GetWinners(),
+		TurnStartTime:  gb.TurnStartTime,
+	}
+
+	switch actionType {
+	case "PlaceTile":
+		if gb.LastPlacedTile != nil {
+			for i := range gb.Tiles {
+				if gb.Tiles[i].Coord.X == gb.LastPlacedTile.X && gb.Tiles[i].Coord.Y == gb.LastPlacedTile.Y {
+					delta.PlacedTile = &gb.Tiles[i]
+					break
+				}
+			}
+		}
+	case "PlaceMeeple":
+		if len(gb.Meeples) > 0 {
+			delta.PlacedMeeple = gb.Meeples[len(gb.Meeples)-1]
+		}
+	}
+
+	return delta
+}
+
+func (gb *GameBoard) RebuildTileMap() {
+	gb.tileMap = make(map[string]PlacedTile)
+	for _, pt := range gb.Tiles {
+		gb.tileMap[CoordKey(pt.Coord)] = pt
+	}
+}
+
+// SetRNG sets a deterministic random number generator for this board.
+// If set, it will be used for randomization in StartGame() instead of the global rand.
+// This is useful for deterministic testing. If nil, the global rand is used.
+func (gb *GameBoard) SetRNG(rng *rand.Rand) {
+	gb.rng = rng
+}
+
+func (gb *GameBoard) StartGame() error {
+	if gb.State != GameStateWaiting {
+		return fmt.Errorf("game has already started")
+	}
+	if len(gb.Players) < 2 {
+		return fmt.Errorf("a game must have at least 2 players to begin")
+	}
+
+	// Randomize starting player and turn order
+	// Use board's RNG if set (for deterministic tests), otherwise use global rand
+	if gb.rng != nil {
+		gb.rng.Shuffle(len(gb.Order), func(i, j int) {
+			gb.Order[i], gb.Order[j] = gb.Order[j], gb.Order[i]
+		})
+	} else {
+		rand.Shuffle(len(gb.Order), func(i, j int) {
+			gb.Order[i], gb.Order[j] = gb.Order[j], gb.Order[i]
+		})
+	}
+	gb.Index = 0
+	gb.Turn.PlayerID = gb.Order[0]
+
+	gb.State = GameStatePlaying
+	gb.PopulateTileRacks()
+	gb.AdvanceTurn()
+	return nil
+}
+
+func (gb *GameBoard) EndGame() []ScoringEvent {
+	if gb.State != GameStatePlaying {
+		return nil
+	}
+
+	// Copy InGameScore to TotalScore (InGameScore naturally stops accruing)
+	for id, player := range gb.Players {
+		player.TotalScore = player.InGameScore
+		gb.Players[id] = player
+	}
+
+	// Calculate end-game scoring (adds to TotalScore)
+	scoringEvents := gb.ScoreIncompleteFeatures()
+	gb.State = GameStateFinished
+	gb.Winners = gb.GetWinners() // Populate the Winners field
+	return scoringEvents
+}
+
+// GetFinalScores returns the final scores for end game action logging
+func (gb *GameBoard) GetFinalScores() map[string]int {
+	scores := make(map[string]int)
+	for playerID, player := range gb.Players {
+		scores[playerID] = player.TotalScore
+	}
+	return scores
+}
+
+// GetWinners returns all player IDs with the highest score (handles ties)
+func (gb *GameBoard) GetWinners() []string {
+	if gb.State != GameStateFinished {
+		return []string{}
+	}
+
+	maxScore := -1
+	var winners []string
+
+	for playerID, player := range gb.Players {
+		if player.TotalScore > maxScore {
+			maxScore = player.TotalScore
+			winners = []string{playerID}
+		} else if player.TotalScore == maxScore {
+			winners = append(winners, playerID)
+		}
+	}
+
+	return winners
+}
+
+func (gb *GameBoard) IsCityComplete(group *FeatureGroup) bool {
+	if group.Type != FeatureCity {
+		return false
+	}
+
+	for _, z := range group.Zones {
+		tile, ok := gb.TileAt(z.Coord)
+		if !ok {
+			return false
+		}
+
+		// Find the exact zone on the tile
+		if z.ZoneIndex >= len(tile.Tile.Zones) {
+			return false
+		}
+		zone := tile.Tile.Zones[z.ZoneIndex]
+
+		// For each edge segment, ensure it's matched by a city segment on a neighboring tile
+		for _, segment := range zone.Edges {
+			neighborCoord := z.Coord.Neighbors()[segment.BaseDirection()]
+			neighborTile, exists := gb.TileAt(neighborCoord)
+			if !exists {
+				return false // open edge
+			}
+
+			oppositeSegment := OppositeSegments[segment]
+			connected := false
+			for _, neighborZone := range neighborTile.Tile.Zones {
+				if neighborZone.Type != FeatureCity {
+					continue
+				}
+				for _, edge := range neighborZone.Edges {
+					if edge == oppositeSegment {
+						connected = true
+						break
+					}
+				}
+				if connected {
+					break
+				}
+			}
+
+			if !connected {
+				return false // edge does not connect to a matching city segment
+			}
+		}
+	}
+
+	return true
+}
+
+func (gb *GameBoard) IsRoadComplete(group *FeatureGroup) bool {
+	if group.Type != FeatureRoad {
+		return false
+	}
+
+	// Count road endpoints (unconnected road edges)
+	roadEndpoints := 0
+
+	// For each zone in the road feature group
+	for _, z := range group.Zones {
+		tile, ok := gb.TileAt(z.Coord)
+		if !ok {
+			return false
+		}
+
+		// Find the zone on the tile
+		if z.ZoneIndex >= len(tile.Tile.Zones) {
+			return false
+		}
+		zone := tile.Tile.Zones[z.ZoneIndex]
+
+		// For each edge segment where this road zone connects
+		for _, segment := range zone.Edges {
+			neighborCoord := z.Coord.Neighbors()[segment.BaseDirection()]
+			neighborTile, exists := gb.TileAt(neighborCoord)
+
+			// If no neighbor tile, this is definitely an open end
+			if !exists {
+				roadEndpoints++
+				continue
+			}
+
+			// Check if the neighboring tile has a road connecting back
+			oppositeSegment := OppositeSegments[segment]
+			hasConnection := false
+
+			for _, neighborZone := range neighborTile.Tile.Zones {
+				if neighborZone.Type != FeatureRoad {
+					continue
+				}
+				for _, edge := range neighborZone.Edges {
+					if edge == oppositeSegment {
+						hasConnection = true
+						break
+					}
+				}
+				if hasConnection {
+					break
+				}
+			}
+
+			// If no connection found, this is an open end
+			if !hasConnection {
+				roadEndpoints++
+			}
+		}
+	}
+
+	// A road is complete only if it forms a closed loop (0 endpoints)
+	return roadEndpoints == 0
+}
+
+// countShields counts the number of shields in a feature group
+func (gb *GameBoard) countShields(group *FeatureGroup) int {
+	shieldCount := 0
+	for _, zoneCoord := range group.Zones {
+		placedTile, ok := gb.TileAt(zoneCoord.Coord)
+		if !ok {
+			continue
+		}
+		if zoneCoord.ZoneIndex >= len(placedTile.Tile.Zones) {
+			continue
+		}
+		zone := placedTile.Tile.Zones[zoneCoord.ZoneIndex]
+		if zone.Bonus != nil && zone.Bonus.Type == BonusShield {
+			shieldCount++
+		}
+	}
+	return shieldCount
+}
+
+func (gb *GameBoard) ScoreCompletedFeatures() []ScoringEvent {
+	rules := gb.scoring()
+	// Ensure ScoredFeatures map is initialized
+	if gb.ScoredFeatures == nil {
+		gb.ScoredFeatures = make(map[string]bool)
+	}
+
+	featureMap := gb.RebuildFeatureMap()
+	var scoringEvents []ScoringEvent
+
+	for _, group := range featureMap {
+		// Skip already scored features
+		if gb.ScoredFeatures[group.ID] {
+			continue
+		}
+
+		// Only score completed cities, roads, and monasteries
+		isComplete := false
+		switch group.Type {
+		case FeatureCity:
+			isComplete = gb.IsCityComplete(group)
+		case FeatureRoad:
+			isComplete = gb.IsRoadComplete(group)
+		case FeatureMonastery:
+			isComplete = gb.IsMonasteryComplete(group)
+		default:
+			continue // only scoring city, road, and monastery
+		}
+		if !isComplete {
+			continue
+		}
+
+		// Determine majority ownership
+		meepleCounts := map[string]int{}
+		for _, m := range group.Meeples {
+			if m.Active {
+				meepleCounts[m.PlayerID]++
+			}
+		}
+
+		if len(meepleCounts) == 0 {
+			continue // no meeples → no one scores
+		}
+
+		// Find max count
+		max := 0
+		for _, count := range meepleCounts {
+			if count > max {
+				max = count
+			}
+		}
+
+		// Collect players with majority
+		var majorityOwners []string
+		for playerID, count := range meepleCounts {
+			if count == max {
+				majorityOwners = append(majorityOwners, playerID)
+			}
+		}
+
+		// Score it
+		points := 0
+		tileCoords := map[string]bool{} // count unique tiles
+		for _, z := range group.Zones {
+			tileCoords[CoordKey(z.Coord)] = true
+		}
+		switch group.Type {
+		case FeatureCity:
+			shieldCount := gb.countShields(group)
+			points = rules.CityTile*len(tileCoords) + rules.CityShield*shieldCount
+		case FeatureRoad:
+			points = rules.RoadTile * len(tileCoords)
+		case FeatureMonastery:
+			points = rules.Monastery
+		}
+
+		// Apply scoring to players and create scoring events
+		for _, playerID := range majorityOwners {
+			player := gb.Players[playerID]
+			player.InGameScore += points
+			gb.Players[playerID] = player
+
+			// Find the actual meeple location for this player in this group
+			var meepleCoord Coord
+			var meepleZoneIndex int
+			for _, m := range group.Meeples {
+				if m.Active && m.PlayerID == playerID {
+					meepleCoord = m.Coord
+					meepleZoneIndex = m.ZoneIndex
+					break
+				}
+			}
+
+			// Create appropriate scoring event based on feature type
+			var event ScoringEvent
+			switch group.Type {
+			case FeatureCity:
+				event = &CompletedCityScoringEvent{
+					PlayerID:        playerID,
+					PlayerName:      gb.Players[playerID].Name,
+					Points:          points,
+					FeatureZones:    group.Zones,
+					MeepleCoord:     meepleCoord,
+					MeepleZoneIndex: meepleZoneIndex,
+				}
+			case FeatureRoad:
+				event = &CompletedRoadScoringEvent{
+					PlayerID:        playerID,
+					PlayerName:      gb.Players[playerID].Name,
+					Points:          points,
+					FeatureZones:    group.Zones,
+					MeepleCoord:     meepleCoord,
+					MeepleZoneIndex: meepleZoneIndex,
+				}
+			case FeatureMonastery:
+				event = &CompletedMonasteryScoringEvent{
+					PlayerID:        playerID,
+					PlayerName:      gb.Players[playerID].Name,
+					Points:          points,
+					FeatureZones:    group.Zones,
+					MeepleCoord:     meepleCoord,
+					MeepleZoneIndex: meepleZoneIndex,
+				}
+			}
+			scoringEvents = append(scoringEvents, event)
+		}
+
+		// Return all meeples in the group
+		for _, m := range group.Meeples {
+			if m.Active {
+				m.Active = false
+				gb.Players[m.PlayerID].Meeples++
+			}
+		}
+
+		// Mark group as scored
+		gb.ScoredFeatures[group.ID] = true
+	}
+
+	return scoringEvents
+}
+
+func (gb *GameBoard) IsMonasteryComplete(group *FeatureGroup) bool {
+	// Check if the group is a monastery
+	if group.Type != FeatureMonastery || len(group.Zones) == 0 {
+		return false
+	}
+	center := group.Zones[0].Coord
+
+	// Check 3x3 grid around the center
+	for dx := -1; dx <= 1; dx++ {
+		for dy := -1; dy <= 1; dy++ {
+			c := Coord{X: center.X + dx, Y: center.Y + dy}
+			if _, ok := gb.tileMap[CoordKey(c)]; !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (gb *GameBoard) ScoreIncompleteFeatures() []ScoringEvent {
+	rules := gb.scoring()
+	// Ensure ScoredFeatures map is initialized
+	if gb.ScoredFeatures == nil {
+		gb.ScoredFeatures = make(map[string]bool)
+	}
+
+	featureMap := gb.RebuildFeatureMap()
+	var scoringEvents []ScoringEvent
+
+	// Pre-compute completed cities once for field scoring optimization
+	completedCities := make([]*FeatureGroup, 0)
+	for _, feature := range featureMap {
+		if feature.Type == FeatureCity && gb.IsCityComplete(feature) {
+			completedCities = append(completedCities, feature)
+		}
+	}
+
+	for _, group := range featureMap {
+		if gb.ScoredFeatures[group.ID] {
+			continue
+		}
+
+		// Only score features that are incomplete but have meeples
+		meepleCounts := map[string]int{}
+		for _, m := range group.Meeples {
+			if m.Active {
+				meepleCounts[m.PlayerID]++
+			}
+		}
+		if len(meepleCounts) == 0 {
+			continue
+		}
+
+		// Score by feature type
+		points := 0
+		tileCoords := map[string]bool{}
+		for _, z := range group.Zones {
+			tileCoords[CoordKey(z.Coord)] = true
+		}
+
+		switch group.Type {
+		case FeatureCity:
+			shieldCount := gb.countShields(group)
+			points = rules.OpenCityTile*len(tileCoords) + rules.OpenCityShield*shieldCount
+		case FeatureRoad:
+			points = rules.OpenRoadTile * len(tileCoords)
+		case FeatureMonastery:
+			center := group.Zones[0].Coord
+			for dx := -1; dx <= 1; dx++ {
+				for dy := -1; dy <= 1; dy++ {
+					c := Coord{X: center.X + dx, Y: center.Y + dy}
+					if _, ok := gb.tileMap[CoordKey(c)]; ok {
+						points += rules.OpenMonasteryTile
+					}
+				}
+			}
+		case FeatureField:
+			// Use optimized helper method with pre-computed cities
+			touchedCities := gb.getTouchedCompletedCitiesFrom(group, completedCities)
+			points = len(touchedCities) * rules.FieldCity
+		default:
+			continue
+		}
+
+		// Majority scoring
+		max := 0
+		for _, count := range meepleCounts {
+			if count > max {
+				max = count
+			}
+		}
+		var majorityOwners []string
+		for playerID, count := range meepleCounts {
+			if count == max {
+				majorityOwners = append(majorityOwners, playerID)
+			}
+		}
+
+		// Apply scoring to players and create scoring events (only if points > 0)
+		if points > 0 {
+			for _, playerID := range majorityOwners {
+				player := gb.Players[playerID]
+				player.TotalScore += points
+				gb.Players[playerID] = player
+
+				// Find the actual meeple location for this player in this group
+				var meepleCoord Coord
+				var meepleZoneIndex int
+				for _, m := range group.Meeples {
+					if m.Active && m.PlayerID == playerID {
+						meepleCoord = m.Coord
+						meepleZoneIndex = m.ZoneIndex
+						break
+					}
+				}
+
+				// Create appropriate scoring event based on feature type
+				var event ScoringEvent
+				switch group.Type {
+				case FeatureCity:
+					event = &IncompleteCityScoringEvent{
+						PlayerID:        playerID,
+						PlayerName:      gb.Players[playerID].Name,
+						Points:          points,
+						FeatureZones:    group.Zones,
+						MeepleCoord:     meepleCoord,
+						MeepleZoneIndex: meepleZoneIndex,
+					}
+				case FeatureRoad:
+					event = &IncompleteRoadScoringEvent{
+						PlayerID:        playerID,
+						PlayerName:      gb.Players[playerID].Name,
+						Points:          points,
+						FeatureZones:    group.Zones,
+						MeepleCoord:     meepleCoord,
+						MeepleZoneIndex: meepleZoneIndex,
+					}
+				case FeatureMonastery:
+					event = &IncompleteMonasteryScoringEvent{
+						PlayerID:        playerID,
+						PlayerName:      gb.Players[playerID].Name,
+						Points:          points,
+						FeatureZones:    group.Zones,
+						MeepleCoord:     meepleCoord,
+						MeepleZoneIndex: meepleZoneIndex,
+					}
+				case FeatureField:
+					touchedCities := gb.getTouchedCompletedCitiesFrom(group, completedCities)
+					event = &FieldScoringEvent{
+						PlayerID:        playerID,
+						PlayerName:      gb.Players[playerID].Name,
+						Points:          points,
+						FeatureZones:    group.Zones,
+						TouchedCities:   touchedCities,
+						MeepleCoord:     meepleCoord,
+						MeepleZoneIndex: meepleZoneIndex,
+					}
+				}
+				scoringEvents = append(scoringEvents, event)
+			}
+		}
+
+		// At game end, meeples remain on the board (consistent with Board Game Arena)
+		// They stay active for display purposes but are not returned to players
+		// Unlike normal gameplay where meeples are marked inactive when returned to player pool
+
+		gb.ScoredFeatures[group.ID] = true
+	}
+
+	return scoringEvents
+}
+
+// scoreFieldGroup calculates the score for a field group based on completed cities it touches
+// Fields score 3 points for each completed city they are adjacent to
+func (gb *GameBoard) scoreFieldGroup(fieldGroup *FeatureGroup) int {
+	if fieldGroup.Type != FeatureField {
+		return 0
+	}
+
+	// Find all completed cities
+	allFeatures := gb.RebuildFeatureMap()
+	completedCities := make([]*FeatureGroup, 0)
+
+	for _, feature := range allFeatures {
+		if feature.Type == FeatureCity && gb.IsCityComplete(feature) {
+			completedCities = append(completedCities, feature)
+		}
+	}
+
+	// Use the optimized helper method
+	touchedCities := gb.getTouchedCompletedCitiesFrom(fieldGroup, completedCities)
+
+	return len(touchedCities) * gb.scoring().FieldCity
+}
+
+// getTouchedCompletedCitiesFrom returns completed cities that the field touches, using pre-computed completed cities
+// This is an optimized version that avoids redundant RebuildFeatureMap() calls
+func (gb *GameBoard) getTouchedCompletedCitiesFrom(fieldGroup *FeatureGroup, completedCities []*FeatureGroup) []*FeatureGroup {
+	if fieldGroup.Type != FeatureField {
+		return nil
+	}
+
+	// Count unique completed cities that this field touches
+	touchedCities := make(map[string]bool)
+	var result []*FeatureGroup
+
+	for _, fieldZoneCoord := range fieldGroup.Zones {
+		// Get the actual tile and zone for this field zone
+		fieldTile, exists := gb.TileAt(fieldZoneCoord.Coord)
+		if !exists {
+			continue
+		}
+		if fieldZoneCoord.ZoneIndex >= len(fieldTile.Tile.Zones) {
+			continue
+		}
+		fieldZone := fieldTile.Tile.Zones[fieldZoneCoord.ZoneIndex]
+
+		// First, check for same-tile adjacency: field and city zones on the same tile
+		// are adjacent if their edge segments are physically next to each other,
+		// OR if the field is a center zone (which touches all other zones on the tile)
+		for cityZoneIndex, cityZone := range fieldTile.Tile.Zones {
+			if cityZone.Type != FeatureCity {
+				continue
+			}
+
+			// Check adjacency
+			adjacent := false
+
+			// Special case: center zones (like monasteries or center fields) touch all other zones
+			if fieldZone.Center {
+				adjacent = true
+			} else {
+				// Check if any field edge segment is adjacent to any city edge segment
+				for _, fieldSeg := range fieldZone.Edges {
+					for _, citySeg := range cityZone.Edges {
+						if gb.areSegmentsAdjacentOnTile(fieldSeg, citySeg, fieldTile.Tile) {
+							adjacent = true
+							break
+						}
+					}
+					if adjacent {
+						break
+					}
+				}
+			}
+
+			if adjacent {
+				// These zones are adjacent on the same tile
+				// Check if this city zone belongs to a completed city
+				for _, city := range completedCities {
+					for _, completedCityZone := range city.Zones {
+						if completedCityZone.Coord == fieldZoneCoord.Coord && completedCityZone.ZoneIndex == cityZoneIndex {
+							cityKey := city.ID
+							if !touchedCities[cityKey] {
+								touchedCities[cityKey] = true
+								result = append(result, city)
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+
+		// Second, check cross-tile adjacency: field edges that connect to city edges on neighboring tiles
+		for _, fieldSegment := range fieldZone.Edges {
+			direction := fieldSegment.BaseDirection()
+			neighborCoord := fieldZoneCoord.Coord.Neighbors()[direction]
+			neighborTile, exists := gb.TileAt(neighborCoord)
+			if !exists {
+				continue
+			}
+
+			// Check if the opposite edge segment connects to a city zone
+			oppositeSegment := OppositeSegments[fieldSegment]
+			for zoneIndex, neighborZone := range neighborTile.Tile.Zones {
+				if neighborZone.Type != FeatureCity {
+					continue
+				}
+
+				// Check if this city zone has an edge segment that matches the opposite segment
+				for _, edge := range neighborZone.Edges {
+					if edge == oppositeSegment {
+						// This field zone edge connects to a city zone edge
+						// Check if this city zone belongs to any completed city
+						for _, city := range completedCities {
+							for _, cityZone := range city.Zones {
+								if cityZone.Coord == neighborCoord && cityZone.ZoneIndex == zoneIndex {
+									// Use city ID as key to ensure we only count each completed city once
+									// regardless of how many zones/tiles the city spans
+									cityKey := city.ID
+									if !touchedCities[cityKey] {
+										touchedCities[cityKey] = true
+										result = append(result, city)
+									}
+									break
+								}
+							}
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+
+	return result
+}
+
+// areSegmentsAdjacent checks if two edge segments are physically next to each other on a tile
+// For example: NorthFull is adjacent to WestNorth, WestFull, EastFull, EastNorth
+func (gb *GameBoard) areSegmentsAdjacent(seg1, seg2 EdgeSegment) bool {
+	// Define adjacency relationships for all edge segments
+	// Segments are adjacent if they share a corner or are next to each other along the perimeter
+	adjacencyMap := map[EdgeSegment][]EdgeSegment{
+		NorthFull: {WestNorth, WestFull, EastFull, EastNorth},
+		NorthWest: {WestNorth, WestFull, NorthMid},
+		NorthMid:  {NorthWest, NorthEast},
+		NorthEast: {NorthMid, EastNorth, EastFull},
+		EastFull:  {NorthEast, NorthFull, SouthFull, SouthEast},
+		EastNorth: {NorthEast, NorthFull, EastMid},
+		EastMid:   {EastNorth, EastSouth},
+		EastSouth: {EastMid, SouthEast, SouthFull},
+		SouthFull: {EastSouth, EastFull, WestFull, WestSouth},
+		SouthEast: {EastSouth, EastFull, SouthMid},
+		SouthMid:  {SouthEast, SouthWest},
+		SouthWest: {SouthMid, WestSouth, WestFull},
+		WestFull:  {SouthWest, SouthFull, NorthFull, NorthWest},
+		WestSouth: {SouthWest, SouthFull, WestMid},
+		WestMid:   {WestSouth, WestNorth},
+		WestNorth: {WestMid, NorthWest, NorthFull},
+	}
+
+	// Check if seg2 is in seg1's adjacency list
+	for _, adj := range adjacencyMap[seg1] {
+		if adj == seg2 {
+			return true
+		}
+	}
+
+	return false
+}
+
+// oppositeFullEdgesAdjacent returns true if seg1 and seg2 are opposite full edges
+// (NorthFull/SouthFull or EastFull/WestFull) and no zone on the tile separates them.
+// A zone separates North/South if it has segments on both East and West sides;
+// it separates East/West if it has segments on both North and South sides.
+func oppositeFullEdgesAdjacent(seg1, seg2 EdgeSegment, tile Tile) bool {
+	var isNorthSouth, isEastWest bool
+	if (seg1 == NorthFull && seg2 == SouthFull) || (seg1 == SouthFull && seg2 == NorthFull) {
+		isNorthSouth = true
+	} else if (seg1 == EastFull && seg2 == WestFull) || (seg1 == WestFull && seg2 == EastFull) {
+		isEastWest = true
+	} else {
+		return false
+	}
+	eastSide := map[EdgeSegment]bool{EastFull: true, EastNorth: true, EastMid: true, EastSouth: true}
+	westSide := map[EdgeSegment]bool{WestFull: true, WestNorth: true, WestMid: true, WestSouth: true}
+	northSide := map[EdgeSegment]bool{NorthFull: true, NorthWest: true, NorthMid: true, NorthEast: true}
+	southSide := map[EdgeSegment]bool{SouthFull: true, SouthWest: true, SouthMid: true, SouthEast: true}
+	for _, z := range tile.Zones {
+		hasEast, hasWest := false, false
+		hasNorth, hasSouth := false, false
+		for _, e := range z.Edges {
+			if eastSide[e] {
+				hasEast = true
+			}
+			if westSide[e] {
+				hasWest = true
+			}
+			if northSide[e] {
+				hasNorth = true
+			}
+			if southSide[e] {
+				hasSouth = true
+			}
+		}
+		if isNorthSouth && hasEast && hasWest {
+			return false
+		}
+		if isEastWest && hasNorth && hasSouth {
+			return false
+		}
+	}
+	return true
+}
+
+// areSegmentsAdjacentOnTile returns true if two segments are adjacent on a tile,
+// either by perimeter adjacency or by being opposite full edges with no separator.
+func (gb *GameBoard) areSegmentsAdjacentOnTile(seg1, seg2 EdgeSegment, tile Tile) bool {
+	if (seg1 == NorthFull && seg2 == SouthFull) || (seg1 == SouthFull && seg2 == NorthFull) ||
+		(seg1 == EastFull && seg2 == WestFull) || (seg1 == WestFull && seg2 == EastFull) {
+		return oppositeFullEdgesAdjacent(seg1, seg2, tile)
+	}
+	return gb.areSegmentsAdjacent(seg1, seg2)
+}
+
+// IsCreator checks if the given player ID is the creator of the game
+func (gb *GameBoard) IsCreator(playerID string) bool {
+	return gb.CreatorID == playerID
+}
+
+// StartTurnTimer records when the current turn began (shown as "waiting since")
+func (gb *GameBoard) StartTurnTimer() {
+	now := time.Now()
+	gb.TurnStartTime = &now
+}
+
+// ClearTurnTimer clears the turn start timestamp
+func (gb *GameBoard) ClearTurnTimer() {
+	gb.TurnStartTime = nil
+}
+
+// GetEmptyAdjacentPositions returns all empty positions adjacent to placed tiles
+func (gb *GameBoard) GetEmptyAdjacentPositions() []Coord {
+	emptyPositions := make(map[string]Coord)
+
+	// If no tiles placed, return origin
+	if len(gb.tileMap) == 0 {
+		return []Coord{{X: 0, Y: 0}}
+	}
+
+	// For each placed tile, check all neighbors
+	for _, placedTile := range gb.Tiles {
+		for _, neighborCoord := range placedTile.Coord.Neighbors() {
+			key := CoordKey(neighborCoord)
+			// If this position is empty and not already in our map
+			if _, exists := gb.tileMap[key]; !exists {
+				emptyPositions[key] = neighborCoord
+			}
+		}
+	}
+
+	// Convert map to slice and sort for deterministic ordering
+	result := make([]Coord, 0, len(emptyPositions))
+	for _, coord := range emptyPositions {
+		result = append(result, coord)
+	}
+
+	// Sort coordinates for deterministic ordering (map iteration is non-deterministic)
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].X != result[j].X {
+			return result[i].X < result[j].X
+		}
+		return result[i].Y < result[j].Y
+	})
+
+	return result
+}
+
+// CanPlaceTileAtIgnorePhase checks if a tile can be placed at a coordinate, ignoring phase checks
+// This is used for calculating valid placements without the turn phase restriction
+func (gb *GameBoard) CanPlaceTileAtIgnorePhase(coord Coord, tile Tile) error {
+	key := CoordKey(coord)
+	if _, exists := gb.tileMap[key]; exists {
+		return fmt.Errorf("tile already placed at %v", coord)
+	}
+	if len(gb.tileMap) > 0 {
+		hasNeighbor := false
+		for dir, neighborCoord := range coord.Neighbors() {
+			if neighborTile, ok := gb.tileMap[CoordKey(neighborCoord)]; ok {
+				hasNeighbor = true
+
+				ourSegments := tile.SegmentsOnDirection(dir)
+				theirSegments := neighborTile.Tile.SegmentsOnDirection(Opposite[dir])
+
+				if !segmentMapsMatch(ourSegments, theirSegments) {
+					return fmt.Errorf("edge segment mismatch at %v", dir)
+				}
+			}
+		}
+		if !hasNeighbor {
+			return fmt.Errorf("tile must be adjacent to existing tiles")
+		}
+	}
+	return nil
+}
+
+// GetValidPlacementsForTile calculates all valid placement positions and rotations for a specific tile
+func (gb *GameBoard) GetValidPlacementsForTile(tile Tile) []ValidPlacement {
+	emptyPositions := gb.GetEmptyAdjacentPositions()
+	validPlacements := []ValidPlacement{}
+
+	// Test each empty position
+	for _, coord := range emptyPositions {
+		validRotations := []int{}
+
+		// Test all 4 rotations
+		for _, rotation := range []int{0, 90, 180, 270} {
+			rotatedTile := tile.Rotated(rotation)
+
+			// Check if this tile with this rotation can be placed at this coordinate
+			// Use CanPlaceTileAtIgnorePhase to avoid phase check
+			if err := gb.CanPlaceTileAtIgnorePhase(coord, rotatedTile); err == nil {
+				validRotations = append(validRotations, rotation)
+			}
+		}
+
+		// If at least one rotation is valid, add this position
+		if len(validRotations) > 0 {
+			validPlacements = append(validPlacements, ValidPlacement{
+				Coord:     coord,
+				Rotations: validRotations,
+			})
+		}
+	}
+
+	return validPlacements
+}
+
+// GetValidPlacementsForPlayer calculates valid placements for all tiles in the current player's rack
+func (gb *GameBoard) GetValidPlacementsForPlayer() map[string][]ValidPlacement {
+	// Only calculate if game is playing and in place phase
+	if gb.State != GameStatePlaying || gb.Turn.Phase != PhasePlace {
+		return nil
+	}
+
+	// Get current player
+	player, exists := gb.Players[gb.Turn.PlayerID]
+	if !exists || len(player.TileRack) == 0 {
+		return nil
+	}
+
+	validPlacements := make(map[string][]ValidPlacement)
+
+	// Calculate valid placements for each tile in player's rack
+	for _, tile := range player.TileRack {
+		placements := gb.GetValidPlacementsForTile(tile)
+		if len(placements) > 0 {
+			validPlacements[tile.ID] = placements
+		}
+	}
+
+	return validPlacements
+}
+
+// GetValidMeeplePlacementsForPlayer calculates valid meeple placements for the current player
+func (gb *GameBoard) GetValidMeeplePlacementsForPlayer() []int {
+	// Only calculate if game is playing and in meeple phase
+	if gb.State != GameStatePlaying || gb.Turn.Phase != PhaseMeeple {
+		return nil
+	}
+
+	// Get current player
+	player, exists := gb.Players[gb.Turn.PlayerID]
+	if !exists || player.Meeples <= 0 {
+		return nil
+	}
+
+	// Must have a last placed tile
+	if gb.LastPlacedTile == nil {
+		return nil
+	}
+
+	// Get the tile at the last placed position
+	tile, exists := gb.tileMap[CoordKey(*gb.LastPlacedTile)]
+	if !exists {
+		return nil
+	}
+
+	validZones := []int{}
+
+	// Check each zone on the last placed tile
+	for zoneIndex := range tile.Tile.Zones {
+		// Check if there's already a meeple on this specific tile and zone
+		hasMeeple := false
+		for _, m := range gb.Meeples {
+			if m.Active && m.Coord == *gb.LastPlacedTile && m.ZoneIndex == zoneIndex {
+				hasMeeple = true
+				break
+			}
+		}
+		if hasMeeple {
+			continue
+		}
+
+		// Check if the connected feature network already has a meeple
+		featureMap := gb.RebuildFeatureMap()
+		targetZone := tile.Tile.Zones[zoneIndex]
+
+		// Find the feature group that contains this specific zone
+		targetZoneKey := zoneKey(*gb.LastPlacedTile, zoneIndex)
+		hasFeatureMeeple := false
+		for _, group := range featureMap {
+			if group.Type != targetZone.Type {
+				continue
+			}
+
+			// Check if this zone is part of this feature group
+			isPartOfGroup := false
+			for _, zoneCoord := range group.Zones {
+				if zoneKey(zoneCoord.Coord, zoneCoord.ZoneIndex) == targetZoneKey {
+					isPartOfGroup = true
+					break
+				}
+			}
+
+			// If this zone is part of a feature group that already has meeples, reject placement
+			if isPartOfGroup && len(group.Meeples) > 0 {
+				hasFeatureMeeple = true
+				break
+			}
+		}
+
+		if !hasFeatureMeeple {
+			validZones = append(validZones, zoneIndex)
+		}
+	}
+
+	return validZones
+}
+
+// CanAnyPlayerMove checks if any player has tiles and can make a valid placement
+func (gb *GameBoard) CanAnyPlayerMove() bool {
+	if len(gb.DrawPile) > 0 {
+		return true // Tiles available, players can potentially draw
+	}
+
+	// No tiles in draw pile, check if any player can place their current tiles
+	emptyPositions := gb.GetEmptyAdjacentPositions()
+	if len(emptyPositions) == 0 {
+		return false
+	}
+
+	for _, player := range gb.Players {
+		for _, tile := range player.TileRack {
+			for _, coord := range emptyPositions {
+				for _, rotation := range []int{0, 90, 180, 270} {
+					rotatedTile := tile.Rotated(rotation)
+					if err := gb.CanPlaceTileAtIgnorePhase(coord, rotatedTile); err == nil {
+						return true
+					}
+				}
+			}
+		}
+	}
+
+	return false
+}

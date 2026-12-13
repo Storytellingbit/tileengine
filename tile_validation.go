@@ -1,0 +1,124 @@
+package tileengine
+
+import (
+	"fmt"
+)
+
+// ValidateTileCatalog validates an entire tile catalog and returns an error if invalid.
+// This is used by RegisterTileCatalog to ensure catalogs are valid before registration.
+func ValidateTileCatalog(catalog map[string]Tile, catalogName string) error {
+	for tileID, tile := range catalog {
+		// Rule 1: Tile ID must be non-empty (map key may differ from tile.ID when reusing images, e.g. training catalog)
+		if tile.ID == "" {
+			return fmt.Errorf("catalog '%s': tile map key '%s' has empty tile.ID", catalogName, tileID)
+		}
+
+		// Rule 2: Tile should have at least one zone
+		if len(tile.Zones) == 0 {
+			return fmt.Errorf("catalog '%s': tile '%s' has no zones", catalogName, tileID)
+		}
+
+		// Validate each zone
+		for i, zone := range tile.Zones {
+			// Rule 3: Zone should have a valid feature type
+			validTypes := []Feature{FeatureCity, FeatureRoad, FeatureField, FeatureMonastery, FeatureBlank}
+			isValidType := false
+			for _, vt := range validTypes {
+				if zone.Type == vt {
+					isValidType = true
+					break
+				}
+			}
+			if !isValidType {
+				return fmt.Errorf("catalog '%s': tile '%s' zone %d has invalid feature type: %s", catalogName, tileID, i, zone.Type)
+			}
+
+			// Rule 4: Coordinates should be reasonable (0-100)
+			if zone.X < 0 || zone.X > 100 || zone.Y < 0 || zone.Y > 100 {
+				return fmt.Errorf("catalog '%s': tile '%s' zone %d has coordinates out of range: X=%f, Y=%f (must be 0-100)", catalogName, tileID, i, zone.X, zone.Y)
+			}
+
+			// Rule 9: Only FeatureCity zones can have BonusShield; bonuses must have valid X/Y
+			if zone.Bonus != nil {
+				if zone.Bonus.X < 0 || zone.Bonus.X > 100 || zone.Bonus.Y < 0 || zone.Bonus.Y > 100 {
+					return fmt.Errorf("catalog '%s': tile '%s' zone %d bonus has coordinates out of range: X=%f, Y=%f (must be 0-100)", catalogName, tileID, i, zone.Bonus.X, zone.Bonus.Y)
+				}
+				if zone.Bonus.Type == BonusShield && zone.Type != FeatureCity {
+					return fmt.Errorf("catalog '%s': tile '%s' zone %d is %s but has BonusShield (only cities can have shields)", catalogName, tileID, i, zone.Type)
+				}
+			}
+		}
+
+		// Rule 5: Validate edge coverage and no overlaps
+		if err := ValidateTileEdgeCoverage(tile, catalogName, tileID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateTileEdgeCoverage validates that a tile's edges are properly defined.
+// Returns an error if there are conflicts (e.g., EastFull + EastMid).
+func ValidateTileEdgeCoverage(tile Tile, catalogName, tileID string) error {
+	// Collect all edge segments from all zones
+	segmentCount := make(map[EdgeSegment]int)
+	for _, zone := range tile.Zones {
+		for _, seg := range zone.Edges {
+			segmentCount[seg]++
+		}
+	}
+
+	// Check for duplicate segments
+	for seg, count := range segmentCount {
+		if count > 1 {
+			return fmt.Errorf("catalog '%s': tile '%s' has segment %s appearing %d times (should appear exactly once)", catalogName, tileID, seg, count)
+		}
+	}
+
+	// Define edge segment relationships
+	edgeSegments := map[string]struct {
+		full     EdgeSegment
+		segments []EdgeSegment
+	}{
+		"North": {NorthFull, []EdgeSegment{NorthWest, NorthMid, NorthEast}},
+		"East":  {EastFull, []EdgeSegment{EastNorth, EastMid, EastSouth}},
+		"South": {SouthFull, []EdgeSegment{SouthEast, SouthMid, SouthWest}},
+		"West":  {WestFull, []EdgeSegment{WestNorth, WestMid, WestSouth}},
+	}
+
+	// For each edge (North, East, South, West), verify coverage
+	for edgeName, edgeInfo := range edgeSegments {
+		hasFull := segmentCount[edgeInfo.full] > 0
+
+		// Count how many individual segments are present
+		individualSegmentCount := 0
+		for _, seg := range edgeInfo.segments {
+			if segmentCount[seg] > 0 {
+				individualSegmentCount++
+			}
+		}
+
+		// Rule 6: Cannot have both Full and individual segments on the same edge
+		// This is the critical check that should catch bugs like tile-O where EastFull
+		// was incorrectly used together with EastMid, EastNorth, and EastSouth
+		if hasFull && individualSegmentCount > 0 {
+			return fmt.Errorf("catalog '%s': tile '%s' has %s edge conflict: %sFull is used together with %d individual segments. Cannot use full edge together with partial edges on the same side",
+				catalogName, tileID, edgeName, edgeName, individualSegmentCount)
+		}
+
+		// Rule 7: Edge must be fully covered
+		if !hasFull && individualSegmentCount > 0 {
+			if individualSegmentCount != len(edgeInfo.segments) {
+				return fmt.Errorf("catalog '%s': tile '%s' %s edge has %d segments but needs %d for full coverage (or use %sFull)",
+					catalogName, tileID, edgeName, individualSegmentCount, len(edgeInfo.segments), edgeName)
+			}
+		}
+
+		// Rule 8: At least one way to cover the edge exists
+		edgeCovered := hasFull || individualSegmentCount == len(edgeInfo.segments)
+		if !edgeCovered {
+			return fmt.Errorf("catalog '%s': tile '%s' %s edge is not fully covered", catalogName, tileID, edgeName)
+		}
+	}
+	return nil
+}

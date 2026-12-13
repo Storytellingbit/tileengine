@@ -1,0 +1,22 @@
+// Package tileengine is a rules engine for tile-laying games: players take turns
+// placing square tiles so their edges match, claim the features the tiles
+// build (cities, roads, monasteries, fields) with meeples, and score them.
+//
+// The engine holds the rules and the board and nothing else: no network, no
+// storage, no graphics. Everything in a GameBoard serialises to JSON, so you
+// can keep games anywhere and drive them from any interface.
+//
+// A turn is:
+//
+//	b.PlaceTile(coord, tile.Rotated(degrees)) // a tile from the player's rack
+//	b.PlaceMeeple(coord, zoneIndex, playerID) // optional
+//	scored, final, err := b.EndTurn()          // score, then next player
+//
+// GetValidPlacementsForPlayer and GetValidMeeplePlacementsForPlayer list the
+// legal moves, and DiscardTile swaps out a tile that fits nowhere.
+//
+// Tiles come from a catalog: a map of tile definitions with how many of each
+// are in the bag. The built-in "starter" catalog is a complete 72-tile set;
+// register your own with RegisterTileCatalog and name it in GameConfig.
+// Point values live in GameConfig.Scoring.
+package tileengine

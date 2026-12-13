@@ -1,0 +1,149 @@
+# tileengine
+
+A rules engine, in Go, for tile-laying games: players take turns adding a
+square tile to a shared map so its edges match its neighbours, put meeples on
+the features the tiles build, and score those features when they're finished.
+
+tileengine is only the rules and the board. It has no server, storage or
+graphics, and its whole state serialises to JSON, so you can put any game on
+top of it: a web app, a bot, a terminal game, a simulator for testing a new
+tile set.
+
+```sh
+go get github.com/lukio3/tileengine
+```
+
+## What it handles
+
+- **Placement:** edge matching on four sides of three segments each, all four
+  rotations, every legal spot for the tile in hand, and swapping a tile that
+  fits nowhere.
+- **Features:** cities, roads, monasteries and fields, traced across any number
+  of tiles. A field can be split by a road, and a city can carry shields.
+- **Meeples:** one per feature (you can't claim a feature someone already
+  holds), majority wins when features merge, and they come back when a feature
+  is scored.
+- **Scoring:** finished features during play, unfinished ones and fields at the
+  end, winners and ties. Every point value is a setting.
+- **Turns:** turn order, tile racks with optional lookahead (see more than one
+  tile ahead), draw pile, end of game.
+
+The feature names are only names. Call them whatever your game is about, and
+draw them however you like. Moon Tiles, a game built on tileengine, calls them
+settlements, tracks, historic sites and regolith, and its meeples are crew.
+
+## A turn
+
+```go
+b := tileengine.NewGameBoard("ada")
+b.AddPlayer("ada", "Ada")
+b.AddPlayer("grace", "Grace")
+b.StartGame()
+
+pid := b.Turn.PlayerID
+held := b.Players[pid].TileRack[0]
+spot := b.GetValidPlacementsForPlayer()[held.ID][0] // where it fits, and which rotations
+tile, _ := tileengine.GetTileByID(b.TileCatalog, held.ID)
+
+b.PlaceTile(spot.Coord, tile.Rotated(spot.Rotations[0]))
+// Optional: claim a feature on the tile just placed.
+// zones := b.GetValidMeeplePlacementsForPlayer()
+// b.PlaceMeeple(spot.Coord, zones[0], pid)
+scored, final, err := b.EndTurn() // scores finished features, passes the turn on
+```
+
+`EndTurn` returns the scoring for that turn and, on the last turn, the
+end-of-game scoring. `b.State` becomes `finished` and `b.Winners` is set.
+
+To see a whole game, run the example. It plays random legal moves and prints
+the map:
+
+```sh
+go run ./examples/random -players 3 -seed 7
+```
+
+## Tiles
+
+A tile is a list of **zones**. Each zone is one feature and the edge segments
+it touches. Every side has three segments, so a road can leave through the
+middle of a side with field on either side of it:
+
+```
+        NorthWest  NorthMid  NorthEast
+WestNorth                           EastNorth
+WestMid                               EastMid
+WestSouth                           EastSouth
+        SouthWest  SouthMid  SouthEast
+```
+
+A city or field that covers a whole side uses `NorthFull`, `EastFull` and so
+on. A zone's `X`, `Y` (0-100, from the bottom left) is where its meeple stands,
+for drawing.
+
+```go
+// A straight road, west to east, with a field on each side.
+straight := tileengine.Tile{
+	ID: "straight",
+	Zones: []tileengine.FeatureZone{
+		{Type: tileengine.FeatureRoad, Edges: []tileengine.EdgeSegment{tileengine.WestMid, tileengine.EastMid}, X: 50, Y: 50},
+		{Type: tileengine.FeatureField, Edges: []tileengine.EdgeSegment{tileengine.NorthFull, tileengine.WestNorth, tileengine.EastNorth}, X: 50, Y: 80},
+		{Type: tileengine.FeatureField, Edges: []tileengine.EdgeSegment{tileengine.SouthFull, tileengine.WestSouth, tileengine.EastSouth}, X: 50, Y: 20},
+	},
+	Count: 8, // copies in the bag
+}
+```
+
+Tiles live in a **catalog**. The built-in `starter` catalog is a complete set
+of 72 tiles of 24 types, and `StarterCatalog()` gives you a copy to change.
+Register your own. `RegisterTileCatalog` panics if a tile doesn't cover all
+four sides or doesn't make sense, so call `ValidateTileCatalog` first if you
+would rather get an error:
+
+```go
+tileengine.RegisterTileCatalog(&tileengine.TileCatalogInfo{ID: "my-set", Tiles: myTiles})
+
+cfg := tileengine.DefaultGameConfig()
+cfg.TileCatalogID = "my-set"
+b := tileengine.NewGameBoardWithConfig("ada", cfg)
+```
+
+## Settings
+
+`GameConfig` holds the seats, meeples each, tile lookahead and catalog.
+`Scoring` holds the points:
+
+| Setting | Default | |
+|---|---|---|
+| `CityTile`, `CityShield` | 2, 2 | finished city, per tile and per shield |
+| `OpenCityTile`, `OpenCityShield` | 1, 1 | unfinished city at the end |
+| `RoadTile`, `OpenRoadTile` | 1, 1 | road, per tile |
+| `Monastery` | 9 | finished monastery |
+| `OpenMonasteryTile` | 1 | unfinished monastery, per tile in its 3×3 square |
+| `FieldCity` | 3 | field, per finished city it touches |
+
+```go
+rules := tileengine.DefaultScoringRules()
+rules.RoadTile = 2
+cfg.Scoring = &rules
+```
+
+## Saving and loading
+
+`GameBoard` marshals to JSON. The catalog isn't saved with it, only its ID, so
+after loading a game:
+
+```go
+var b tileengine.GameBoard
+json.Unmarshal(data, &b)
+b.TileCatalog = tileengine.MustGetTileCatalog(b.Config.TileCatalogID).Tiles
+b.RebuildTileMap()
+```
+
+## Status
+
+tileengine is young and its API may still change before v1. It came out of a
+real game, and that game runs on it. Issues and pull requests are welcome.
+
+## Licence
+
+MIT
