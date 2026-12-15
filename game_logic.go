@@ -723,6 +723,20 @@ func (gb *GameBoard) nextUnusedColor() string {
 	return PlayerColors[len(gb.Players)%len(PlayerColors)]
 }
 
+// NewGame is NewGameBoardWithConfig that returns an error, instead of
+// panicking, when the config names no catalog or one that isn't registered.
+func NewGame(creatorID string, config GameConfig) (*GameBoard, error) {
+	if config.TileCatalogID == "" {
+		return nil, fmt.Errorf("TileCatalogID is required in GameConfig")
+	}
+	if _, err := GetTileCatalog(config.TileCatalogID); err != nil {
+		return nil, err
+	}
+	return NewGameBoardWithConfig(creatorID, config), nil
+}
+
+// NewGameBoardWithConfig creates a board. It panics if config names no
+// catalog or an unregistered one; use NewGame to get an error instead.
 func NewGameBoardWithConfig(creatorID string, config GameConfig) *GameBoard {
 	// Look up catalog from registry
 	catalogID := config.TileCatalogID
@@ -733,16 +747,7 @@ func NewGameBoardWithConfig(creatorID string, config GameConfig) *GameBoard {
 	catalogInfo := MustGetTileCatalog(catalogID)
 	catalog := catalogInfo.Tiles
 
-	tileIDs := make([]string, 0, len(catalog))
-	for id, tile := range catalog {
-		count := tile.Count
-		if count <= 0 {
-			count = 1
-		}
-		for i := 0; i < count; i++ {
-			tileIDs = append(tileIDs, id)
-		}
-	}
+	tileIDs := newDrawPile(catalog)
 	rand.Shuffle(len(tileIDs), func(i, j int) {
 		tileIDs[i], tileIDs[j] = tileIDs[j], tileIDs[i]
 	})
@@ -764,7 +769,31 @@ func NewGameBoardWithConfig(creatorID string, config GameConfig) *GameBoard {
 	}
 }
 
-// DrawTile draws a tile from the draw pile
+// newDrawPile lists every tile in the catalog Count times, in a fixed order
+// (sorted by ID), so that a seeded shuffle always gives the same pile.
+func newDrawPile(catalog map[string]Tile) []string {
+	ids := make([]string, 0, len(catalog))
+	for id := range catalog {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	pile := make([]string, 0, len(ids))
+	for _, id := range ids {
+		count := catalog[id].Count
+		if count <= 0 {
+			count = 1
+		}
+		for i := 0; i < count; i++ {
+			pile = append(pile, id)
+		}
+	}
+	return pile
+}
+
+// DrawTile removes the top tile from the draw pile without giving it to anyone.
+//
+// Deprecated: the tile is lost. Racks are filled for you by StartGame,
+// PlaceTile and DiscardTile; nothing in a normal game needs to call this.
 func (gb *GameBoard) DrawTile() error {
 	if len(gb.DrawPile) == 0 {
 		return fmt.Errorf("no more tiles to draw")
@@ -1201,6 +1230,11 @@ func (gb *GameBoard) AdvanceTurn() []ScoringEvent {
 	return nil // No scoring events in normal turn advancement
 }
 
+// PlaceTile places tile for the current player.
+//
+// Deprecated: use PlaceTileByID, which checks whose turn it is and takes the
+// tile's shape from the catalog. PlaceTile now also rejects a tile whose
+// shape differs from the catalog, but it cannot tell who is calling.
 func (gb *GameBoard) PlaceTile(coord Coord, tile Tile) error {
 	if gb.Turn.Phase != PhasePlace {
 		return fmt.Errorf("cannot place tile during phase: %s", gb.Turn.Phase)
@@ -1212,8 +1246,8 @@ func (gb *GameBoard) PlaceTile(coord Coord, tile Tile) error {
 
 	// Apply validations for properly started games
 	if gb.State == GameStatePlaying && len(gb.Order) > 0 && len(gb.Players) > 0 {
-		if !gb.IsPlayersTurn(gb.Turn.PlayerID) {
-			return fmt.Errorf("not your turn")
+		if err := gb.matchesCatalog(tile); err != nil {
+			return err
 		}
 
 		if err := gb.CanPlaceTileAt(coord, tile); err != nil {
@@ -1241,6 +1275,71 @@ func (gb *GameBoard) PlaceTile(coord Coord, tile Tile) error {
 	gb.LastPlacedTile = &coord
 
 	_ = gb.AdvanceTurn() // Ignore any end-game scoring events here
+	return nil
+}
+
+// PlaceTileByID places a tile from playerID's rack at coord, turned
+// clockwise by rotation degrees (0, 90, 180 or 270). The tile's shape comes
+// from the game's catalog, never from the caller, and the call fails unless
+// it is playerID's turn. Prefer it to PlaceTile.
+func (gb *GameBoard) PlaceTileByID(playerID string, coord Coord, tileID string, rotation int) error {
+	if gb.State != GameStatePlaying {
+		return fmt.Errorf("game is not in progress")
+	}
+	if !gb.IsPlayersTurn(playerID) {
+		return fmt.Errorf("not your turn")
+	}
+	if rotation%90 != 0 || rotation < 0 || rotation >= 360 {
+		return fmt.Errorf("rotation must be 0, 90, 180 or 270, not %d", rotation)
+	}
+	player, ok := gb.Players[playerID]
+	if !ok {
+		return fmt.Errorf("player not found: %s", playerID)
+	}
+	inRack := false
+	for _, t := range player.TileRack {
+		if t.ID == tileID {
+			inRack = true
+			break
+		}
+	}
+	if !inRack {
+		return fmt.Errorf("tile not in your rack: %s", tileID)
+	}
+	tile, ok := GetTileByID(gb.TileCatalog, tileID)
+	if !ok {
+		return fmt.Errorf("tile ID not found in catalog: %s", tileID)
+	}
+	return gb.PlaceTile(coord, tile.Rotated(rotation))
+}
+
+// matchesCatalog reports an error if tile has the ID of a catalog tile but
+// not exactly its edges and feature types at tile.Rotation, so a caller
+// cannot pass in a catalog tile whose shape has been changed.
+func (gb *GameBoard) matchesCatalog(tile Tile) error {
+	want, ok := GetTileByID(gb.TileCatalog, tile.ID)
+	if !ok {
+		// Not a catalog tile (tests and hand-built boards do this). It can
+		// only come from a rack when the rack itself was edited, and
+		// PlaceTile still checks the rack.
+		return nil
+	}
+	want = want.Rotated(tile.Rotation)
+	if len(want.Zones) != len(tile.Zones) {
+		return fmt.Errorf("tile %s does not match the catalog", tile.ID)
+	}
+	for i, z := range want.Zones {
+		got := tile.Zones[i]
+		if got.Type != z.Type || got.Center != z.Center || len(got.Edges) != len(z.Edges) ||
+			(got.Bonus == nil) != (z.Bonus == nil) || (got.Bonus != nil && got.Bonus.Type != z.Bonus.Type) {
+			return fmt.Errorf("tile %s does not match the catalog", tile.ID)
+		}
+		for j, e := range z.Edges {
+			if got.Edges[j] != e {
+				return fmt.Errorf("tile %s does not match the catalog", tile.ID)
+			}
+		}
+	}
 	return nil
 }
 
@@ -1290,8 +1389,36 @@ func (gb *GameBoard) PlaceMeeple(coord Coord, zoneIndex int, playerID string) er
 }
 
 // DiscardTile discards a specific tile from the player's rack and replaces it with a new one from the draw pile
-// Only allowed if the player has no valid placements available
+// Only allowed if the player has no valid placements available. If the draw
+// pile is empty, so the rack is left empty, the turn passes to the next
+// player, or the game ends. Use DiscardUnplayableTile to get the end-of-game
+// scoring in that case.
 func (gb *GameBoard) DiscardTile(playerID string, tileID string) error {
+	_, err := gb.DiscardUnplayableTile(playerID, tileID)
+	return err
+}
+
+// DiscardUnplayableTile is DiscardTile that also returns the end-of-game
+// scoring when the discard ends the game (final is nil otherwise).
+func (gb *GameBoard) DiscardUnplayableTile(playerID string, tileID string) (final []ScoringEvent, err error) {
+	if err := gb.discardTile(playerID, tileID); err != nil {
+		return nil, err
+	}
+	if len(gb.Players[playerID].TileRack) > 0 {
+		return nil, nil
+	}
+	// Nothing left to play this turn: pass, as EndTurn would.
+	gb.ValidPlacements = nil
+	gb.LastPlacedTile = nil
+	gb.Turn.Phase = PhaseEnd
+	final = gb.AdvanceTurn()
+	if gb.State == GameStatePlaying {
+		gb.AdvanceTurn() // draw -> place
+	}
+	return final, nil
+}
+
+func (gb *GameBoard) discardTile(playerID string, tileID string) error {
 	if !gb.IsPlayersTurn(playerID) {
 		return fmt.Errorf("not your turn")
 	}
@@ -1349,7 +1476,7 @@ func (t Tile) Rotated(degrees int) Tile {
 		return t
 	}
 	rotated := t
-	rotated.Rotation = rotation
+	rotated.Rotation = (t.Rotation + rotation) % 360 // rotations add up when chained
 	rotated.Zones = make([]FeatureZone, len(t.Zones))
 
 	for i, zone := range t.Zones {
@@ -1460,11 +1587,26 @@ func (gb *GameBoard) RebuildTileMap() {
 	}
 }
 
-// SetRNG sets a deterministic random number generator for this board.
-// If set, it will be used for randomization in StartGame() instead of the global rand.
-// This is useful for deterministic testing. If nil, the global rand is used.
+// SetRNG sets the random number generator for this board. Call it before
+// StartGame: if no tile has been dealt or placed yet, the draw pile is
+// shuffled again with rng, and StartGame uses it for the turn order, so the
+// same seed always gives the same game. If nil, the global rand is used.
 func (gb *GameBoard) SetRNG(rng *rand.Rand) {
 	gb.rng = rng
+	if rng == nil || gb.State != GameStateWaiting || len(gb.Tiles) > 0 || gb.TileCatalog == nil {
+		return
+	}
+	for _, p := range gb.Players {
+		if len(p.TileRack) > 0 {
+			return
+		}
+	}
+	pile := newDrawPile(gb.TileCatalog)
+	if len(pile) != len(gb.DrawPile) {
+		return // the pile was set up by hand; leave it alone
+	}
+	rng.Shuffle(len(pile), func(i, j int) { pile[i], pile[j] = pile[j], pile[i] })
+	gb.DrawPile = pile
 }
 
 func (gb *GameBoard) StartGame() error {
@@ -1531,7 +1673,11 @@ func (gb *GameBoard) GetWinners() []string {
 	maxScore := -1
 	var winners []string
 
-	for playerID, player := range gb.Players {
+	for _, playerID := range gb.Order {
+		player, ok := gb.Players[playerID]
+		if !ok {
+			continue
+		}
 		if player.TotalScore > maxScore {
 			maxScore = player.TotalScore
 			winners = []string{playerID}
@@ -1987,29 +2133,6 @@ func (gb *GameBoard) ScoreIncompleteFeatures() []ScoringEvent {
 	}
 
 	return scoringEvents
-}
-
-// scoreFieldGroup calculates the score for a field group based on completed cities it touches
-// Fields score 3 points for each completed city they are adjacent to
-func (gb *GameBoard) scoreFieldGroup(fieldGroup *FeatureGroup) int {
-	if fieldGroup.Type != FeatureField {
-		return 0
-	}
-
-	// Find all completed cities
-	allFeatures := gb.RebuildFeatureMap()
-	completedCities := make([]*FeatureGroup, 0)
-
-	for _, feature := range allFeatures {
-		if feature.Type == FeatureCity && gb.IsCityComplete(feature) {
-			completedCities = append(completedCities, feature)
-		}
-	}
-
-	// Use the optimized helper method
-	touchedCities := gb.getTouchedCompletedCitiesFrom(fieldGroup, completedCities)
-
-	return len(touchedCities) * gb.scoring().FieldCity
 }
 
 // getTouchedCompletedCitiesFrom returns completed cities that the field touches, using pre-computed completed cities

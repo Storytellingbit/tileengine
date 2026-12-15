@@ -53,33 +53,6 @@ func newBoardWithTestCatalog(t *testing.T, catalog map[string]Tile) *GameBoard {
 	return board
 }
 
-// Helper function to check if a slice contains a segment
-func containsSegment(slice []EdgeSegment, item EdgeSegment) bool {
-	for _, s := range slice {
-		if s == item {
-			return true
-		}
-	}
-	return false
-}
-
-func newBoardForDrawTest(drawPile []string, tiles map[string]Tile) *GameBoard {
-	// Note: This function creates a board with a custom tile set
-	// The caller is responsible for managing the TileCatalog if needed
-	return &GameBoard{
-		State:          GameStatePlaying,
-		Tiles:          []PlacedTile{},
-		Meeples:        []*Meeple{},
-		Players:        make(map[string]*Player),
-		Turn:           Turn{Phase: PhaseDraw},
-		Order:          []string{"p1"},
-		Index:          0,
-		tileMap:        make(map[string]PlacedTile),
-		DrawPile:       drawPile,
-		ScoredFeatures: make(map[string]bool),
-	}
-}
-
 func TestTurnProgressionWithMeeplePlacement(t *testing.T) {
 	t.Parallel()
 	board := newBoardWithPlayers(t)

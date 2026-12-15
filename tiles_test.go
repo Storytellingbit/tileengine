@@ -7,16 +7,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Helper function to check if a slice contains an element
-func contains(slice []EdgeSegment, item EdgeSegment) bool {
-	for _, s := range slice {
-		if s == item {
-			return true
-		}
-	}
-	return false
-}
-
 // TestTileCatalogValidity ensures the starter catalog has valid definitions and 72 tiles total.
 // Note: Validation also runs automatically at init time via RegisterTileCatalog.
 func TestTileCatalogValidity(t *testing.T) {

@@ -41,11 +41,10 @@ b.AddPlayer("grace", "Grace")
 b.StartGame()
 
 pid := b.Turn.PlayerID
-held := b.Players[pid].TileRack[0]
-spot := b.GetValidPlacementsForPlayer()[held.ID][0] // where it fits, and which rotations
-tile, _ := tileengine.GetTileByID(b.TileCatalog, held.ID)
+held := b.Players[pid].TileRack[0].ID
+spot := b.GetValidPlacementsForPlayer()[held][0] // where it fits, and which rotations
 
-b.PlaceTile(spot.Coord, tile.Rotated(spot.Rotations[0]))
+b.PlaceTileByID(pid, spot.Coord, held, spot.Rotations[0])
 // Optional: claim a feature on the tile just placed.
 // zones := b.GetValidMeeplePlacementsForPlayer()
 // b.PlaceMeeple(spot.Coord, zones[0], pid)
@@ -54,6 +53,24 @@ scored, final, err := b.EndTurn() // scores finished features, passes the turn o
 
 `EndTurn` returns the scoring for that turn and, on the last turn, the
 end-of-game scoring. `b.State` becomes `finished` and `b.Winners` is set.
+
+`PlaceTileByID` takes the tile's ID and rotation and looks its shape up in the
+catalog, and it fails unless it's that player's turn. On a server, pass the ID
+of the signed-in player, never one sent by the client. (The older
+`PlaceTile(coord, tile)` still works but is deprecated: it can't tell who is
+calling.)
+
+If the tile in hand fits nowhere, `DiscardUnplayableTile(pid, held)` swaps it
+for the next one in the bag. When the bag is empty the turn passes instead, and
+if that was the last tile in play the game ends and the end-of-game scoring is
+returned.
+
+For a repeatable game, set the random generator before `StartGame`: the same
+seed then gives the same draw pile and turn order.
+
+```go
+b.SetRNG(rand.New(rand.NewSource(seed)))
+```
 
 To see a whole game, run the example. It plays random legal moves and prints
 the map:
@@ -104,7 +121,7 @@ tileengine.RegisterTileCatalog(&tileengine.TileCatalogInfo{ID: "my-set", Tiles: 
 
 cfg := tileengine.DefaultGameConfig()
 cfg.TileCatalogID = "my-set"
-b := tileengine.NewGameBoardWithConfig("ada", cfg)
+b, err := tileengine.NewGame("ada", cfg) // error if the catalog isn't registered
 ```
 
 ## Settings
