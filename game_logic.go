@@ -581,7 +581,20 @@ func (f *FieldScoringEvent) isScoringEvent()                     {}
 
 // RebuildFeatureMap scans the board and builds up connected features
 func (gb *GameBoard) RebuildFeatureMap() FeatureMap {
-	featureMap := make(FeatureMap)
+	groups := gb.featuresInBoardOrder()
+	featureMap := make(FeatureMap, len(groups))
+	for _, group := range groups {
+		featureMap[group.ID] = group
+	}
+	return featureMap
+}
+
+// featuresInBoardOrder is RebuildFeatureMap as a list, in a fixed order:
+// by the first zone of each feature in tile placement order, then zone
+// order. Scoring walks this list, so a turn that scores several features
+// always reports them in the same order.
+func (gb *GameBoard) featuresInBoardOrder() []*FeatureGroup {
+	var groups []*FeatureGroup
 	seen := make(map[string]bool)
 
 	for _, placed := range gb.Tiles {
@@ -594,10 +607,38 @@ func (gb *GameBoard) RebuildFeatureMap() FeatureMap {
 			for _, v := range visited {
 				seen[v] = true
 			}
-			featureMap[group.ID] = group
+			groups = append(groups, group)
 		}
 	}
-	return featureMap
+	return groups
+}
+
+// majorityOwners lists the players with the most meeples in meepleCounts,
+// in turn order, so tied owners are always scored in the same order.
+func (gb *GameBoard) majorityOwners(meepleCounts map[string]int) []string {
+	max := 0
+	for _, count := range meepleCounts {
+		if count > max {
+			max = count
+		}
+	}
+	var owners []string
+	listed := make(map[string]bool, len(meepleCounts))
+	for _, playerID := range gb.Order {
+		if meepleCounts[playerID] == max && max > 0 {
+			owners = append(owners, playerID)
+			listed[playerID] = true
+		}
+	}
+	// Anyone not in the turn order (not reachable in normal play) follows, by ID.
+	var rest []string
+	for playerID, count := range meepleCounts {
+		if count == max && !listed[playerID] {
+			rest = append(rest, playerID)
+		}
+	}
+	sort.Strings(rest)
+	return append(owners, rest...)
 }
 
 // exploreFeature performs a flood fill from the starting zone to collect connected zones
@@ -1864,10 +1905,9 @@ func (gb *GameBoard) ScoreCompletedFeatures() []ScoringEvent {
 		gb.ScoredFeatures = make(map[string]bool)
 	}
 
-	featureMap := gb.RebuildFeatureMap()
 	var scoringEvents []ScoringEvent
 
-	for _, group := range featureMap {
+	for _, group := range gb.featuresInBoardOrder() {
 		// Skip already scored features
 		if gb.ScoredFeatures[group.ID] {
 			continue
@@ -1901,21 +1941,8 @@ func (gb *GameBoard) ScoreCompletedFeatures() []ScoringEvent {
 			continue // no meeples → no one scores
 		}
 
-		// Find max count
-		max := 0
-		for _, count := range meepleCounts {
-			if count > max {
-				max = count
-			}
-		}
-
-		// Collect players with majority
-		var majorityOwners []string
-		for playerID, count := range meepleCounts {
-			if count == max {
-				majorityOwners = append(majorityOwners, playerID)
-			}
-		}
+		// Collect players with majority, in turn order
+		majorityOwners := gb.majorityOwners(meepleCounts)
 
 		// Score it
 		points := 0
@@ -2025,18 +2052,18 @@ func (gb *GameBoard) ScoreIncompleteFeatures() []ScoringEvent {
 		gb.ScoredFeatures = make(map[string]bool)
 	}
 
-	featureMap := gb.RebuildFeatureMap()
+	features := gb.featuresInBoardOrder()
 	var scoringEvents []ScoringEvent
 
 	// Pre-compute completed cities once for field scoring optimization
 	completedCities := make([]*FeatureGroup, 0)
-	for _, feature := range featureMap {
+	for _, feature := range features {
 		if feature.Type == FeatureCity && gb.IsCityComplete(feature) {
 			completedCities = append(completedCities, feature)
 		}
 	}
 
-	for _, group := range featureMap {
+	for _, group := range features {
 		if gb.ScoredFeatures[group.ID] {
 			continue
 		}
@@ -2083,19 +2110,8 @@ func (gb *GameBoard) ScoreIncompleteFeatures() []ScoringEvent {
 			continue
 		}
 
-		// Majority scoring
-		max := 0
-		for _, count := range meepleCounts {
-			if count > max {
-				max = count
-			}
-		}
-		var majorityOwners []string
-		for playerID, count := range meepleCounts {
-			if count == max {
-				majorityOwners = append(majorityOwners, playerID)
-			}
-		}
+		// Majority scoring, owners in turn order
+		majorityOwners := gb.majorityOwners(meepleCounts)
 
 		// Apply scoring to players and create scoring events (only if points > 0)
 		if points > 0 {

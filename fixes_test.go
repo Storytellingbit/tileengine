@@ -1,6 +1,7 @@
 package tileengine
 
 import (
+	"fmt"
 	"math/rand"
 	"testing"
 
@@ -174,9 +175,16 @@ func TestRotatedAddsUp(t *testing.T) {
 	assert.Equal(t, 0, tile.Rotated(270).Rotated(90).Rotation)
 }
 
+// eventLine describes a scoring event exactly, keeping its position in the
+// list, so two runs can be compared event for event.
+func eventLine(e ScoringEvent) string {
+	return fmt.Sprintf("%s %s %d %v %v#%d", e.GetFeatureType(), e.GetPlayerID(), e.GetPoints(), e.GetFeatureZones(), e.GetMeepleCoord(), e.GetMeepleZoneIndex())
+}
+
 // playSeeded plays a whole game of random legal moves using only the
-// recommended API and returns the final scores in turn order.
-func playSeeded(t *testing.T, seed int64) (order []string, scores []int, tiles []PlacedTile) {
+// recommended API and returns the final scores in turn order, and every
+// scoring event in the order the engine reported it.
+func playSeeded(t *testing.T, seed int64) (order []string, scores []int, tiles []PlacedTile, events []string) {
 	t.Helper()
 	b := NewGameBoard("p0")
 	for i, n := range []string{"Ada", "Grace", "Alan"} {
@@ -190,30 +198,48 @@ func playSeeded(t *testing.T, seed int64) (order []string, scores []int, tiles [
 		held := b.Players[pid].TileRack[0].ID
 		opts := b.GetValidPlacementsForPlayer()[held]
 		if len(opts) == 0 {
-			_, err := b.DiscardUnplayableTile(pid, held)
+			final, err := b.DiscardUnplayableTile(pid, held)
 			require.NoError(t, err)
+			for _, e := range final {
+				events = append(events, "final "+eventLine(e))
+			}
 			continue
 		}
 		o := opts[moves.Intn(len(opts))]
 		require.NoError(t, b.PlaceTileByID(pid, o.Coord, held, o.Rotations[moves.Intn(len(o.Rotations))]))
-		if z := b.GetValidMeeplePlacementsForPlayer(); len(z) > 0 && moves.Intn(3) == 0 {
+		if z := b.GetValidMeeplePlacementsForPlayer(); len(z) > 0 && moves.Intn(2) == 0 {
 			require.NoError(t, b.PlaceMeeple(o.Coord, z[moves.Intn(len(z))], pid))
 		}
-		_, _, err := b.EndTurn()
+		scored, final, err := b.EndTurn()
 		require.NoError(t, err)
+		for _, e := range scored {
+			events = append(events, eventLine(e))
+		}
+		for _, e := range final {
+			events = append(events, "final "+eventLine(e))
+		}
 	}
 	for _, id := range b.Order {
 		scores = append(scores, b.Players[id].TotalScore)
 	}
-	return b.Order, scores, b.Tiles
+	return b.Order, scores, b.Tiles, events
 }
 
 func TestSameSeedSameGame(t *testing.T) {
-	o1, s1, t1 := playSeeded(t, 7)
-	o2, s2, t2 := playSeeded(t, 7)
+	o1, s1, t1, e1 := playSeeded(t, 7)
+	o2, s2, t2, e2 := playSeeded(t, 7)
 	assert.Equal(t, o1, o2)
 	assert.Equal(t, s1, s2)
 	assert.Equal(t, t1, t2)
+	// Every scoring event, in the order reported: several features scored in
+	// one turn, and tied owners, must come out in the same order every time.
+	require.NotEmpty(t, e1)
+	assert.Equal(t, e1, e2)
+	for seed := int64(1); seed <= 10; seed++ {
+		_, _, _, a := playSeeded(t, seed)
+		_, _, _, b := playSeeded(t, seed)
+		assert.Equal(t, a, b, "seed %d", seed)
+	}
 
 	// And the pile itself is fixed by the seed.
 	a, b := NewGameBoard("x"), NewGameBoard("x")
