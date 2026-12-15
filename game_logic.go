@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"slices"
 	"sort"
+	"strconv"
 	"time"
 )
 
@@ -179,7 +180,71 @@ var edgeSegmentToDirection = map[EdgeSegment]Direction{
 }
 
 func (es EdgeSegment) BaseDirection() Direction {
+	switch es {
+	case NorthFull, NorthWest, NorthMid, NorthEast:
+		return North
+	case EastFull, EastNorth, EastMid, EastSouth:
+		return East
+	case SouthFull, SouthWest, SouthMid, SouthEast:
+		return South
+	case WestFull, WestNorth, WestMid, WestSouth:
+		return West
+	}
 	return edgeSegmentToDirection[es]
+}
+
+// opposite is OppositeSegments[seg] without a map lookup.
+func opposite(seg EdgeSegment) EdgeSegment {
+	switch seg {
+	case NorthFull:
+		return SouthFull
+	case EastFull:
+		return WestFull
+	case SouthFull:
+		return NorthFull
+	case WestFull:
+		return EastFull
+	case NorthWest:
+		return SouthWest
+	case NorthMid:
+		return SouthMid
+	case NorthEast:
+		return SouthEast
+	case EastNorth:
+		return WestNorth
+	case EastMid:
+		return WestMid
+	case EastSouth:
+		return WestSouth
+	case SouthEast:
+		return NorthEast
+	case SouthMid:
+		return NorthMid
+	case SouthWest:
+		return NorthWest
+	case WestNorth:
+		return EastNorth
+	case WestMid:
+		return EastMid
+	case WestSouth:
+		return EastSouth
+	}
+	return OppositeSegments[seg]
+}
+
+// oppositeSide is Opposite[d] without a map lookup.
+func oppositeSide(d Direction) Direction {
+	switch d {
+	case North:
+		return South
+	case East:
+		return West
+	case South:
+		return North
+	case West:
+		return East
+	}
+	return Opposite[d]
 }
 
 func RotateSegment(seg EdgeSegment, degrees int) EdgeSegment {
@@ -312,8 +377,34 @@ func (c Coord) Neighbors() map[Direction]Coord {
 	}
 }
 
+// neighbor is the coordinate next to c in direction d, without the map
+// that Neighbors builds.
+func (c Coord) neighbor(d Direction) Coord {
+	switch d {
+	case North:
+		return Coord{c.X, c.Y + 1}
+	case East:
+		return Coord{c.X + 1, c.Y}
+	case South:
+		return Coord{c.X, c.Y - 1}
+	case West:
+		return Coord{c.X - 1, c.Y}
+	}
+	return c
+}
+
+// sides lists the four directions in a fixed order.
+var sides = [4]Direction{North, East, South, West}
+
 func CoordKey(c Coord) string {
-	return fmt.Sprintf("%d,%d", c.X, c.Y)
+	return strconv.Itoa(c.X) + "," + strconv.Itoa(c.Y)
+}
+
+// zoneRef identifies one zone of one placed tile; it is the map key the
+// engine uses internally in place of the zoneKey string.
+type zoneRef struct {
+	c    Coord
+	zone int
 }
 
 // ValidPlacement represents a valid placement position for a tile with its valid rotations
@@ -401,7 +492,7 @@ type GameBoard struct {
 	Turn                  Turn                        `json:"turn"`
 	Order                 []string                    `json:"order"`
 	Index                 int                         `json:"index"`
-	tileMap               map[string]PlacedTile       `json:"-"`
+	tileMap               map[Coord]PlacedTile        `json:"-"`
 	DrawPile              []string                    `json:"drawPile"`
 	ScoredFeatures        map[string]bool             `json:"-"`
 	CreatorID             string                      `json:"creatorId"`
@@ -595,19 +686,28 @@ func (gb *GameBoard) RebuildFeatureMap() FeatureMap {
 // always reports them in the same order.
 func (gb *GameBoard) featuresInBoardOrder() []*FeatureGroup {
 	var groups []*FeatureGroup
-	seen := make(map[string]bool)
+	groupOf := make(map[zoneRef]*FeatureGroup, len(gb.Tiles)*4)
 
 	for _, placed := range gb.Tiles {
 		for zoneIndex, zone := range placed.Tile.Zones {
-			zk := zoneKey(placed.Coord, zoneIndex)
-			if seen[zk] {
+			if groupOf[zoneRef{placed.Coord, zoneIndex}] != nil {
 				continue
 			}
-			group, visited := gb.exploreFeature(placed.Coord, zone, zoneIndex)
-			for _, v := range visited {
-				seen[v] = true
+			group := gb.traceFeature(placed.Coord, zone, zoneIndex)
+			for _, z := range group.Zones {
+				groupOf[zoneRef{z.Coord, z.ZoneIndex}] = group
 			}
 			groups = append(groups, group)
+		}
+	}
+
+	// Hand each active meeple to the feature it stands on, in board order.
+	for _, m := range gb.Meeples {
+		if !m.Active {
+			continue
+		}
+		if g := groupOf[zoneRef{m.Coord, m.ZoneIndex}]; g != nil {
+			g.Meeples = append(g.Meeples, m)
 		}
 	}
 	return groups
@@ -641,24 +741,42 @@ func (gb *GameBoard) majorityOwners(meepleCounts map[string]int) []string {
 	return append(owners, rest...)
 }
 
-// exploreFeature performs a flood fill from the starting zone to collect connected zones
+// exploreFeature performs a flood fill from the starting zone to collect
+// connected zones, and the active meeples on them. The second result lists
+// the zones visited, as their zoneKey strings.
 func (gb *GameBoard) exploreFeature(start Coord, startZone FeatureZone, startZoneIndex int) (*FeatureGroup, []string) {
-	id := fmt.Sprintf("feature-%s-%d", CoordKey(start), startZoneIndex)
+	group := gb.traceFeature(start, startZone, startZoneIndex)
+	in := make(map[zoneRef]bool, len(group.Zones))
+	visited := make([]string, len(group.Zones))
+	for i, z := range group.Zones {
+		in[zoneRef{z.Coord, z.ZoneIndex}] = true
+		visited[i] = zoneKey(z.Coord, z.ZoneIndex)
+	}
+	for _, m := range gb.Meeples {
+		if m.Active && in[zoneRef{m.Coord, m.ZoneIndex}] {
+			group.Meeples = append(group.Meeples, m)
+		}
+	}
+	return group, visited
+}
+
+// traceFeature flood-fills from the starting zone across matching edges and
+// returns the group without its meeples.
+func (gb *GameBoard) traceFeature(start Coord, startZone FeatureZone, startZoneIndex int) *FeatureGroup {
 	group := &FeatureGroup{
-		ID:      id,
+		ID:      "feature-" + CoordKey(start) + "-" + strconv.Itoa(startZoneIndex),
 		Type:    startZone.Type,
 		Zones:   []FeatureZoneCoord{},
 		Meeples: []*Meeple{},
 	}
 
 	// Get the start tile to get its TileID
-	startPlacedTile, ok := gb.TileAt(start)
 	startTileID := TileID("")
-	if ok {
+	if startPlacedTile, ok := gb.TileAt(start); ok {
 		startTileID = TileID(startPlacedTile.Tile.ID)
 	}
 
-	visited := []string{}
+	visited := make(map[zoneRef]bool)
 	stack := []FeatureZoneCoord{{Coord: start, ZoneIndex: startZoneIndex, TileID: startTileID}}
 
 	for len(stack) > 0 {
@@ -666,18 +784,11 @@ func (gb *GameBoard) exploreFeature(start Coord, startZone FeatureZone, startZon
 		current := stack[n]
 		stack = stack[:n]
 
-		key := zoneKey(current.Coord, current.ZoneIndex)
-		alreadySeen := false
-		for _, v := range visited {
-			if v == key {
-				alreadySeen = true
-				break
-			}
-		}
-		if alreadySeen {
+		key := zoneRef{current.Coord, current.ZoneIndex}
+		if visited[key] {
 			continue
 		}
-		visited = append(visited, key)
+		visited[key] = true
 		group.Zones = append(group.Zones, current)
 
 		// Get current zone details from the tile
@@ -692,14 +803,13 @@ func (gb *GameBoard) exploreFeature(start Coord, startZone FeatureZone, startZon
 
 		// Explore all neighboring tiles across matching edges
 		for _, segment := range currentZone.Edges {
-			neighborCoord := current.Coord.Neighbors()[segment.BaseDirection()]
+			neighborCoord := current.Coord.neighbor(segment.BaseDirection())
 			neighborPlacedTile, exists := gb.TileAt(neighborCoord)
-
 			if !exists {
 				continue
 			}
 
-			oppositeSegment := OppositeSegments[segment]
+			oppositeSegment := opposite(segment)
 			for neighborZoneIndex, neighborZone := range neighborPlacedTile.Tile.Zones {
 				if neighborZone.Type != currentZone.Type {
 					continue
@@ -717,21 +827,7 @@ func (gb *GameBoard) exploreFeature(start Coord, startZone FeatureZone, startZon
 			}
 		}
 	}
-
-	// Collect any active meeples in this group
-	for _, m := range gb.Meeples {
-		if !m.Active {
-			continue
-		}
-		for _, z := range group.Zones {
-			if m.Coord == z.Coord && m.ZoneIndex == z.ZoneIndex {
-				group.Meeples = append(group.Meeples, m)
-				break
-			}
-		}
-	}
-
-	return group, visited
+	return group
 }
 
 func NewGameBoard(creatorID string) *GameBoard {
@@ -798,7 +894,7 @@ func NewGameBoardWithConfig(creatorID string, config GameConfig) *GameBoard {
 	return &GameBoard{
 		dealtPile:      slices.Clone(tileIDs),
 		State:          GameStateWaiting,
-		tileMap:        make(map[string]PlacedTile),
+		tileMap:        make(map[Coord]PlacedTile),
 		Tiles:          []PlacedTile{},
 		Meeples:        []*Meeple{},
 		Players:        make(map[string]*Player),
@@ -1088,41 +1184,161 @@ func (gb *GameBoard) CreatorRejoinAsPlayer() error {
 }
 
 func (gb *GameBoard) TileAt(c Coord) (PlacedTile, bool) {
-	placed, ok := gb.tileMap[CoordKey(c)]
+	placed, ok := gb.tileMap[c]
 	return placed, ok
 }
 
 func zoneKey(coord Coord, zoneIndex int) string {
-	return fmt.Sprintf("%d@%s", zoneIndex, CoordKey(coord))
+	return strconv.Itoa(zoneIndex) + "@" + CoordKey(coord)
 }
 
 func (gb *GameBoard) CanPlaceTileAt(coord Coord, tile Tile) error {
-	key := CoordKey(coord)
-	if _, exists := gb.tileMap[key]; exists {
-		return fmt.Errorf("tile already placed at %v", coord)
-	}
-	if len(gb.tileMap) > 0 {
-		hasNeighbor := false
-		for dir, neighborCoord := range coord.Neighbors() {
-			if neighborTile, ok := gb.tileMap[CoordKey(neighborCoord)]; ok {
-				hasNeighbor = true
-
-				ourSegments := tile.SegmentsOnDirection(dir)
-				theirSegments := neighborTile.Tile.SegmentsOnDirection(Opposite[dir])
-
-				if !segmentMapsMatch(ourSegments, theirSegments) {
-					return fmt.Errorf("edge segment mismatch at %v", dir)
-				}
-			}
-		}
-		if !hasNeighbor {
-			return fmt.Errorf("tile must be adjacent to existing tiles")
-		}
+	if err := gb.fitsAt(coord, tile); err != nil {
+		return err
 	}
 	if gb.Turn.Phase != PhasePlace {
 		return fmt.Errorf("cannot place tile during phase: %s", gb.Turn.Phase)
 	}
 	return nil
+}
+
+// fitsAt checks that coord is free, touches the board (unless the board is
+// empty) and that every side of tile matches the tile next to it.
+func (gb *GameBoard) fitsAt(coord Coord, tile Tile) error {
+	if _, exists := gb.tileMap[coord]; exists {
+		return fmt.Errorf("tile already placed at %v", coord)
+	}
+	if len(gb.tileMap) == 0 {
+		return nil
+	}
+	hasNeighbor := false
+	var ours *[4]sideProfile
+	for _, dir := range sides {
+		neighborTile, ok := gb.tileMap[coord.neighbor(dir)]
+		if !ok {
+			continue
+		}
+		hasNeighbor = true
+		if ours == nil {
+			p := tile.sideProfiles()
+			ours = &p
+		}
+		theirs := neighborTile.Tile.sideProfile(oppositeSide(dir))
+		if ours[sideIndex(dir)] != theirs {
+			return fmt.Errorf("edge segment mismatch at %v", dir)
+		}
+	}
+	if !hasNeighbor {
+		return fmt.Errorf("tile must be adjacent to existing tiles")
+	}
+	return nil
+}
+
+// sideProfile is what one side of a tile shows its neighbour: either one
+// feature along the whole side (full) or one feature on each of its three
+// segments, listed west to east or north to south, so that two touching
+// sides match when their profiles are equal. It gives the same answer as
+// comparing SegmentsOnDirection maps with segmentMapsMatch.
+type sideProfile struct {
+	full     bool
+	fullType Feature
+	has      [3]bool
+	types    [3]Feature
+}
+
+func sideIndex(d Direction) int {
+	switch d {
+	case North:
+		return 0
+	case East:
+		return 1
+	case South:
+		return 2
+	}
+	return 3
+}
+
+// segmentSlot places a segment on its side: which side, whether it is the
+// full edge, and which of the three slots (ordered so opposite segments share
+// a slot: NorthWest and SouthWest are both slot 0).
+func segmentSlot(seg EdgeSegment) (side int, full bool, slot int, ok bool) {
+	switch seg {
+	case NorthFull:
+		return 0, true, 0, true
+	case NorthWest:
+		return 0, false, 0, true
+	case NorthMid:
+		return 0, false, 1, true
+	case NorthEast:
+		return 0, false, 2, true
+	case EastFull:
+		return 1, true, 0, true
+	case EastNorth:
+		return 1, false, 0, true
+	case EastMid:
+		return 1, false, 1, true
+	case EastSouth:
+		return 1, false, 2, true
+	case SouthFull:
+		return 2, true, 0, true
+	case SouthWest:
+		return 2, false, 0, true
+	case SouthMid:
+		return 2, false, 1, true
+	case SouthEast:
+		return 2, false, 2, true
+	case WestFull:
+		return 3, true, 0, true
+	case WestNorth:
+		return 3, false, 0, true
+	case WestMid:
+		return 3, false, 1, true
+	case WestSouth:
+		return 3, false, 2, true
+	}
+	return 0, false, 0, false
+}
+
+// sideProfiles works out all four sides at once.
+func (t Tile) sideProfiles() [4]sideProfile {
+	var out [4]sideProfile
+	for _, zone := range t.Zones {
+		for _, seg := range zone.Edges {
+			side, full, slot, ok := segmentSlot(seg)
+			if !ok {
+				continue
+			}
+			if full {
+				out[side].full = true
+				out[side].fullType = zone.Type
+			} else {
+				out[side].has[slot] = true
+				out[side].types[slot] = zone.Type
+			}
+		}
+	}
+	return out
+}
+
+func (t Tile) sideProfile(d Direction) sideProfile {
+	var out sideProfile
+	want := sideIndex(d)
+	for _, zone := range t.Zones {
+		for _, seg := range zone.Edges {
+			side, full, slot, ok := segmentSlot(seg)
+			if !ok || side != want {
+				continue
+			}
+			if full {
+				out.full = true
+				out.fullType = zone.Type
+			} else {
+				out.has[slot] = true
+				out.types[slot] = zone.Type
+			}
+		}
+	}
+	return out
 }
 
 func (t *Tile) SegmentsOnDirection(dir Direction) map[EdgeSegment]Feature {
@@ -1182,7 +1398,7 @@ func (gb *GameBoard) CanPlaceMeepleAt(playerID string, coord Coord, zoneIndex in
 		return fmt.Errorf("no meeples left")
 	}
 
-	tile, exists := gb.tileMap[CoordKey(coord)]
+	tile, exists := gb.tileMap[coord]
 	if !exists {
 		return fmt.Errorf("no tile at given coordinate")
 	}
@@ -1208,7 +1424,6 @@ func (gb *GameBoard) CanPlaceMeepleAt(playerID string, coord Coord, zoneIndex in
 	targetZone := tile.Tile.Zones[zoneIndex]
 
 	// Find the feature group that contains this specific zone
-	targetZoneKey := zoneKey(coord, zoneIndex)
 	for _, group := range featureMap {
 		if group.Type != targetZone.Type {
 			continue
@@ -1217,7 +1432,7 @@ func (gb *GameBoard) CanPlaceMeepleAt(playerID string, coord Coord, zoneIndex in
 		// Check if this zone is part of this feature group
 		isPartOfGroup := false
 		for _, zoneCoord := range group.Zones {
-			if zoneKey(zoneCoord.Coord, zoneCoord.ZoneIndex) == targetZoneKey {
+			if zoneCoord.Coord == coord && zoneCoord.ZoneIndex == zoneIndex {
 				isPartOfGroup = true
 				break
 			}
@@ -1326,12 +1541,11 @@ func (gb *GameBoard) PlaceTile(coord Coord, tile Tile) error {
 		}
 	}
 
-	key := CoordKey(coord)
-	if _, exists := gb.tileMap[key]; exists {
+	if _, exists := gb.tileMap[coord]; exists {
 		return fmt.Errorf("tile already exists at %v", coord)
 	}
 	placed := PlacedTile{Coord: coord, Tile: tile, PlacedBy: gb.Turn.PlayerID}
-	gb.tileMap[key] = placed
+	gb.tileMap[coord] = placed
 	gb.Tiles = append(gb.Tiles, placed)
 
 	// Track the last placed tile for meeple placement
@@ -1657,10 +1871,14 @@ func (gb *GameBoard) NewGameStateDelta(actionType string) *GameStateDelta {
 	return delta
 }
 
+// RebuildTileMap rebuilds the board's index of tiles by position from
+// Tiles. Call it after loading a GameBoard from JSON (and after setting
+// TileCatalog), before any other call: the index isn't saved, and without it
+// the board behaves as if it were empty.
 func (gb *GameBoard) RebuildTileMap() {
-	gb.tileMap = make(map[string]PlacedTile)
+	gb.tileMap = make(map[Coord]PlacedTile, len(gb.Tiles))
 	for _, pt := range gb.Tiles {
-		gb.tileMap[CoordKey(pt.Coord)] = pt
+		gb.tileMap[pt.Coord] = pt
 	}
 }
 
@@ -1785,13 +2003,13 @@ func (gb *GameBoard) IsCityComplete(group *FeatureGroup) bool {
 
 		// For each edge segment, ensure it's matched by a city segment on a neighboring tile
 		for _, segment := range zone.Edges {
-			neighborCoord := z.Coord.Neighbors()[segment.BaseDirection()]
+			neighborCoord := z.Coord.neighbor(segment.BaseDirection())
 			neighborTile, exists := gb.TileAt(neighborCoord)
 			if !exists {
 				return false // open edge
 			}
 
-			oppositeSegment := OppositeSegments[segment]
+			oppositeSegment := opposite(segment)
 			connected := false
 			for _, neighborZone := range neighborTile.Tile.Zones {
 				if neighborZone.Type != FeatureCity {
@@ -1840,7 +2058,7 @@ func (gb *GameBoard) IsRoadComplete(group *FeatureGroup) bool {
 
 		// For each edge segment where this road zone connects
 		for _, segment := range zone.Edges {
-			neighborCoord := z.Coord.Neighbors()[segment.BaseDirection()]
+			neighborCoord := z.Coord.neighbor(segment.BaseDirection())
 			neighborTile, exists := gb.TileAt(neighborCoord)
 
 			// If no neighbor tile, this is definitely an open end
@@ -1850,7 +2068,7 @@ func (gb *GameBoard) IsRoadComplete(group *FeatureGroup) bool {
 			}
 
 			// Check if the neighboring tile has a road connecting back
-			oppositeSegment := OppositeSegments[segment]
+			oppositeSegment := opposite(segment)
 			hasConnection := false
 
 			for _, neighborZone := range neighborTile.Tile.Zones {
@@ -1946,9 +2164,9 @@ func (gb *GameBoard) ScoreCompletedFeatures() []ScoringEvent {
 
 		// Score it
 		points := 0
-		tileCoords := map[string]bool{} // count unique tiles
+		tileCoords := map[Coord]bool{} // count unique tiles
 		for _, z := range group.Zones {
-			tileCoords[CoordKey(z.Coord)] = true
+			tileCoords[z.Coord] = true
 		}
 		switch group.Type {
 		case FeatureCity:
@@ -2037,7 +2255,7 @@ func (gb *GameBoard) IsMonasteryComplete(group *FeatureGroup) bool {
 	for dx := -1; dx <= 1; dx++ {
 		for dy := -1; dy <= 1; dy++ {
 			c := Coord{X: center.X + dx, Y: center.Y + dy}
-			if _, ok := gb.tileMap[CoordKey(c)]; !ok {
+			if _, ok := gb.tileMap[c]; !ok {
 				return false
 			}
 		}
@@ -2081,9 +2299,9 @@ func (gb *GameBoard) ScoreIncompleteFeatures() []ScoringEvent {
 
 		// Score by feature type
 		points := 0
-		tileCoords := map[string]bool{}
+		tileCoords := map[Coord]bool{}
 		for _, z := range group.Zones {
-			tileCoords[CoordKey(z.Coord)] = true
+			tileCoords[z.Coord] = true
 		}
 
 		switch group.Type {
@@ -2097,7 +2315,7 @@ func (gb *GameBoard) ScoreIncompleteFeatures() []ScoringEvent {
 			for dx := -1; dx <= 1; dx++ {
 				for dy := -1; dy <= 1; dy++ {
 					c := Coord{X: center.X + dx, Y: center.Y + dy}
-					if _, ok := gb.tileMap[CoordKey(c)]; ok {
+					if _, ok := gb.tileMap[c]; ok {
 						points += rules.OpenMonasteryTile
 					}
 				}
@@ -2259,14 +2477,14 @@ func (gb *GameBoard) getTouchedCompletedCitiesFrom(fieldGroup *FeatureGroup, com
 		// Second, check cross-tile adjacency: field edges that connect to city edges on neighboring tiles
 		for _, fieldSegment := range fieldZone.Edges {
 			direction := fieldSegment.BaseDirection()
-			neighborCoord := fieldZoneCoord.Coord.Neighbors()[direction]
+			neighborCoord := fieldZoneCoord.Coord.neighbor(direction)
 			neighborTile, exists := gb.TileAt(neighborCoord)
 			if !exists {
 				continue
 			}
 
 			// Check if the opposite edge segment connects to a city zone
-			oppositeSegment := OppositeSegments[fieldSegment]
+			oppositeSegment := opposite(fieldSegment)
 			for zoneIndex, neighborZone := range neighborTile.Tile.Zones {
 				if neighborZone.Type != FeatureCity {
 					continue
@@ -2304,35 +2522,35 @@ func (gb *GameBoard) getTouchedCompletedCitiesFrom(fieldGroup *FeatureGroup, com
 // areSegmentsAdjacent checks if two edge segments are physically next to each other on a tile
 // For example: NorthFull is adjacent to WestNorth, WestFull, EastFull, EastNorth
 func (gb *GameBoard) areSegmentsAdjacent(seg1, seg2 EdgeSegment) bool {
-	// Define adjacency relationships for all edge segments
-	// Segments are adjacent if they share a corner or are next to each other along the perimeter
-	adjacencyMap := map[EdgeSegment][]EdgeSegment{
-		NorthFull: {WestNorth, WestFull, EastFull, EastNorth},
-		NorthWest: {WestNorth, WestFull, NorthMid},
-		NorthMid:  {NorthWest, NorthEast},
-		NorthEast: {NorthMid, EastNorth, EastFull},
-		EastFull:  {NorthEast, NorthFull, SouthFull, SouthEast},
-		EastNorth: {NorthEast, NorthFull, EastMid},
-		EastMid:   {EastNorth, EastSouth},
-		EastSouth: {EastMid, SouthEast, SouthFull},
-		SouthFull: {EastSouth, EastFull, WestFull, WestSouth},
-		SouthEast: {EastSouth, EastFull, SouthMid},
-		SouthMid:  {SouthEast, SouthWest},
-		SouthWest: {SouthMid, WestSouth, WestFull},
-		WestFull:  {SouthWest, SouthFull, NorthFull, NorthWest},
-		WestSouth: {SouthWest, SouthFull, WestMid},
-		WestMid:   {WestSouth, WestNorth},
-		WestNorth: {WestMid, NorthWest, NorthFull},
-	}
-
 	// Check if seg2 is in seg1's adjacency list
-	for _, adj := range adjacencyMap[seg1] {
+	for _, adj := range segmentAdjacency[seg1] {
 		if adj == seg2 {
 			return true
 		}
 	}
 
 	return false
+}
+
+// segmentAdjacency lists, for each edge segment, the segments that share a
+// corner with it or sit next to it along the perimeter.
+var segmentAdjacency = map[EdgeSegment][]EdgeSegment{
+	NorthFull: {WestNorth, WestFull, EastFull, EastNorth},
+	NorthWest: {WestNorth, WestFull, NorthMid},
+	NorthMid:  {NorthWest, NorthEast},
+	NorthEast: {NorthMid, EastNorth, EastFull},
+	EastFull:  {NorthEast, NorthFull, SouthFull, SouthEast},
+	EastNorth: {NorthEast, NorthFull, EastMid},
+	EastMid:   {EastNorth, EastSouth},
+	EastSouth: {EastMid, SouthEast, SouthFull},
+	SouthFull: {EastSouth, EastFull, WestFull, WestSouth},
+	SouthEast: {EastSouth, EastFull, SouthMid},
+	SouthMid:  {SouthEast, SouthWest},
+	SouthWest: {SouthMid, WestSouth, WestFull},
+	WestFull:  {SouthWest, SouthFull, NorthFull, NorthWest},
+	WestSouth: {SouthWest, SouthFull, WestMid},
+	WestMid:   {WestSouth, WestNorth},
+	WestNorth: {WestMid, NorthWest, NorthFull},
 }
 
 // oppositeFullEdgesAdjacent returns true if seg1 and seg2 are opposite full edges
@@ -2348,24 +2566,18 @@ func oppositeFullEdgesAdjacent(seg1, seg2 EdgeSegment, tile Tile) bool {
 	} else {
 		return false
 	}
-	eastSide := map[EdgeSegment]bool{EastFull: true, EastNorth: true, EastMid: true, EastSouth: true}
-	westSide := map[EdgeSegment]bool{WestFull: true, WestNorth: true, WestMid: true, WestSouth: true}
-	northSide := map[EdgeSegment]bool{NorthFull: true, NorthWest: true, NorthMid: true, NorthEast: true}
-	southSide := map[EdgeSegment]bool{SouthFull: true, SouthWest: true, SouthMid: true, SouthEast: true}
 	for _, z := range tile.Zones {
 		hasEast, hasWest := false, false
 		hasNorth, hasSouth := false, false
 		for _, e := range z.Edges {
-			if eastSide[e] {
+			switch e.BaseDirection() {
+			case East:
 				hasEast = true
-			}
-			if westSide[e] {
+			case West:
 				hasWest = true
-			}
-			if northSide[e] {
+			case North:
 				hasNorth = true
-			}
-			if southSide[e] {
+			case South:
 				hasSouth = true
 			}
 		}
@@ -2407,28 +2619,22 @@ func (gb *GameBoard) ClearTurnTimer() {
 
 // GetEmptyAdjacentPositions returns all empty positions adjacent to placed tiles
 func (gb *GameBoard) GetEmptyAdjacentPositions() []Coord {
-	emptyPositions := make(map[string]Coord)
-
 	// If no tiles placed, return origin
 	if len(gb.tileMap) == 0 {
 		return []Coord{{X: 0, Y: 0}}
 	}
 
-	// For each placed tile, check all neighbors
+	// For each placed tile, collect the empty neighbours, once each
+	seen := make(map[Coord]bool, len(gb.Tiles)*2)
+	result := make([]Coord, 0, len(gb.Tiles)*2)
 	for _, placedTile := range gb.Tiles {
-		for _, neighborCoord := range placedTile.Coord.Neighbors() {
-			key := CoordKey(neighborCoord)
-			// If this position is empty and not already in our map
-			if _, exists := gb.tileMap[key]; !exists {
-				emptyPositions[key] = neighborCoord
+		for _, dir := range sides {
+			c := placedTile.Coord.neighbor(dir)
+			if _, exists := gb.tileMap[c]; !exists && !seen[c] {
+				seen[c] = true
+				result = append(result, c)
 			}
 		}
-	}
-
-	// Convert map to slice and sort for deterministic ordering
-	result := make([]Coord, 0, len(emptyPositions))
-	for _, coord := range emptyPositions {
-		result = append(result, coord)
 	}
 
 	// Sort coordinates for deterministic ordering (map iteration is non-deterministic)
@@ -2445,29 +2651,7 @@ func (gb *GameBoard) GetEmptyAdjacentPositions() []Coord {
 // CanPlaceTileAtIgnorePhase checks if a tile can be placed at a coordinate, ignoring phase checks
 // This is used for calculating valid placements without the turn phase restriction
 func (gb *GameBoard) CanPlaceTileAtIgnorePhase(coord Coord, tile Tile) error {
-	key := CoordKey(coord)
-	if _, exists := gb.tileMap[key]; exists {
-		return fmt.Errorf("tile already placed at %v", coord)
-	}
-	if len(gb.tileMap) > 0 {
-		hasNeighbor := false
-		for dir, neighborCoord := range coord.Neighbors() {
-			if neighborTile, ok := gb.tileMap[CoordKey(neighborCoord)]; ok {
-				hasNeighbor = true
-
-				ourSegments := tile.SegmentsOnDirection(dir)
-				theirSegments := neighborTile.Tile.SegmentsOnDirection(Opposite[dir])
-
-				if !segmentMapsMatch(ourSegments, theirSegments) {
-					return fmt.Errorf("edge segment mismatch at %v", dir)
-				}
-			}
-		}
-		if !hasNeighbor {
-			return fmt.Errorf("tile must be adjacent to existing tiles")
-		}
-	}
-	return nil
+	return gb.fitsAt(coord, tile)
 }
 
 // GetValidPlacementsForTile calculates all valid placement positions and rotations for a specific tile
@@ -2475,17 +2659,20 @@ func (gb *GameBoard) GetValidPlacementsForTile(tile Tile) []ValidPlacement {
 	emptyPositions := gb.GetEmptyAdjacentPositions()
 	validPlacements := []ValidPlacement{}
 
+	// Work out each rotation once, not once per position.
+	rotations := [4]int{0, 90, 180, 270}
+	var rotated [4]Tile
+	for i, r := range rotations {
+		rotated[i] = tile.Rotated(r)
+	}
+
 	// Test each empty position
 	for _, coord := range emptyPositions {
 		validRotations := []int{}
 
 		// Test all 4 rotations
-		for _, rotation := range []int{0, 90, 180, 270} {
-			rotatedTile := tile.Rotated(rotation)
-
-			// Check if this tile with this rotation can be placed at this coordinate
-			// Use CanPlaceTileAtIgnorePhase to avoid phase check
-			if err := gb.CanPlaceTileAtIgnorePhase(coord, rotatedTile); err == nil {
+		for i, rotation := range rotations {
+			if err := gb.fitsAt(coord, rotated[i]); err == nil {
 				validRotations = append(validRotations, rotation)
 			}
 		}
@@ -2547,12 +2734,15 @@ func (gb *GameBoard) GetValidMeeplePlacementsForPlayer() []int {
 	}
 
 	// Get the tile at the last placed position
-	tile, exists := gb.tileMap[CoordKey(*gb.LastPlacedTile)]
+	tile, exists := gb.tileMap[*gb.LastPlacedTile]
 	if !exists {
 		return nil
 	}
 
 	validZones := []int{}
+	// Which feature each zone of the new tile belongs to; one rebuild serves
+	// every zone.
+	featureMap := gb.RebuildFeatureMap()
 
 	// Check each zone on the last placed tile
 	for zoneIndex := range tile.Tile.Zones {
@@ -2569,11 +2759,10 @@ func (gb *GameBoard) GetValidMeeplePlacementsForPlayer() []int {
 		}
 
 		// Check if the connected feature network already has a meeple
-		featureMap := gb.RebuildFeatureMap()
 		targetZone := tile.Tile.Zones[zoneIndex]
 
 		// Find the feature group that contains this specific zone
-		targetZoneKey := zoneKey(*gb.LastPlacedTile, zoneIndex)
+		last := *gb.LastPlacedTile
 		hasFeatureMeeple := false
 		for _, group := range featureMap {
 			if group.Type != targetZone.Type {
@@ -2583,7 +2772,7 @@ func (gb *GameBoard) GetValidMeeplePlacementsForPlayer() []int {
 			// Check if this zone is part of this feature group
 			isPartOfGroup := false
 			for _, zoneCoord := range group.Zones {
-				if zoneKey(zoneCoord.Coord, zoneCoord.ZoneIndex) == targetZoneKey {
+				if zoneCoord.Coord == last && zoneCoord.ZoneIndex == zoneIndex {
 					isPartOfGroup = true
 					break
 				}
@@ -2618,10 +2807,10 @@ func (gb *GameBoard) CanAnyPlayerMove() bool {
 
 	for _, player := range gb.Players {
 		for _, tile := range player.TileRack {
+			rotated := [4]Tile{tile, tile.Rotated(90), tile.Rotated(180), tile.Rotated(270)}
 			for _, coord := range emptyPositions {
-				for _, rotation := range []int{0, 90, 180, 270} {
-					rotatedTile := tile.Rotated(rotation)
-					if err := gb.CanPlaceTileAtIgnorePhase(coord, rotatedTile); err == nil {
+				for _, rt := range rotated {
+					if err := gb.fitsAt(coord, rt); err == nil {
 						return true
 					}
 				}
