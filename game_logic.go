@@ -15,7 +15,11 @@ const (
 	FeatureMonastery = "monastery"
 	FeatureField     = "field"
 	FeatureBlank     = "blank"
-	MaxPlayers       = 5
+	// FeatureRiver is water running across tiles, as in the river expansion.
+	// Its edges match only other river edges, so the river splits fields the
+	// way a road does. A river never scores and no meeple may stand on one.
+	FeatureRiver = "river"
+	MaxPlayers   = 5
 )
 
 type GameConfig struct {
@@ -1382,6 +1386,10 @@ func (gb *GameBoard) IsPlayersTurn(playerID string) bool {
 	return gb.Turn.PlayerID == playerID
 }
 
+// CanPlaceMeepleAt reports whether playerID may put a meeple on zone
+// zoneIndex of the tile at coord: it must be their meeple phase, the tile
+// must be the one they just placed, the zone must not be a river, and no
+// meeple may already stand on the feature that zone belongs to.
 func (gb *GameBoard) CanPlaceMeepleAt(playerID string, coord Coord, zoneIndex int) error {
 	if !gb.IsPlayersTurn(playerID) {
 		return fmt.Errorf("not your turn")
@@ -1410,6 +1418,10 @@ func (gb *GameBoard) CanPlaceMeepleAt(playerID string, coord Coord, zoneIndex in
 	// Only allow meeple placement on the last placed tile
 	if gb.LastPlacedTile == nil || *gb.LastPlacedTile != coord {
 		return fmt.Errorf("can only place meeples on the tile just placed")
+	}
+
+	if tile.Tile.Zones[zoneIndex].Type == FeatureRiver {
+		return fmt.Errorf("meeples can't be placed on a river")
 	}
 
 	// Check if there's already a meeple on this specific tile and zone
@@ -2715,7 +2727,9 @@ func (gb *GameBoard) GetValidPlacementsForPlayer() map[string][]ValidPlacement {
 	return validPlacements
 }
 
-// GetValidMeeplePlacementsForPlayer calculates valid meeple placements for the current player
+// GetValidMeeplePlacementsForPlayer lists the zones of the tile just placed
+// where the current player may put a meeple, by the same rules as
+// CanPlaceMeepleAt. River zones are never listed.
 func (gb *GameBoard) GetValidMeeplePlacementsForPlayer() []int {
 	// Only calculate if game is playing and in meeple phase
 	if gb.State != GameStatePlaying || gb.Turn.Phase != PhaseMeeple {
@@ -2760,6 +2774,9 @@ func (gb *GameBoard) GetValidMeeplePlacementsForPlayer() []int {
 
 		// Check if the connected feature network already has a meeple
 		targetZone := tile.Tile.Zones[zoneIndex]
+		if targetZone.Type == FeatureRiver {
+			continue // no meeple may stand on a river
+		}
 
 		// Find the feature group that contains this specific zone
 		last := *gb.LastPlacedTile
