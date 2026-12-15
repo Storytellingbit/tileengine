@@ -17,11 +17,12 @@ func Example() {
 	}
 
 	first := b.Turn.PlayerID
-	held := b.Players[first].TileRack[0]
-	spot := b.GetValidPlacementsForPlayer()[held.ID][0]
-	tile, _ := tileengine.GetTileByID(b.TileCatalog, held.ID)
+	held := b.Players[first].TileRack[0].ID
+	spot := b.GetValidPlacementsForPlayer()[held][0]
 
-	_ = b.PlaceTile(spot.Coord, tile.Rotated(spot.Rotations[0]))
+	if err := b.PlaceTileByID(first, spot.Coord, held, spot.Rotations[0]); err != nil {
+		panic(err)
+	}
 	_, _, _ = b.EndTurn()
 
 	fmt.Println("tiles on the board:", len(b.Tiles))
@@ -53,7 +54,10 @@ func ExampleRegisterTileCatalog() {
 	rules.RoadTile = 2 // roads are worth double in this variant
 	cfg.Scoring = &rules
 
-	b := tileengine.NewGameBoardWithConfig("ada", cfg)
+	b, err := tileengine.NewGame("ada", cfg)
+	if err != nil {
+		panic(err)
+	}
 	fmt.Println(len(b.DrawPile), "tiles in the bag")
 	// Output: 30 tiles in the bag
 }

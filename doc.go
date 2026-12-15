@@ -8,12 +8,13 @@
 //
 // A turn is:
 //
-//	b.PlaceTile(coord, tile.Rotated(degrees)) // a tile from the player's rack
-//	b.PlaceMeeple(coord, zoneIndex, playerID) // optional
-//	scored, final, err := b.EndTurn()          // score, then next player
+//	b.PlaceTileByID(playerID, coord, tileID, degrees) // a tile from the player's rack
+//	b.PlaceMeeple(coord, zoneIndex, playerID)         // optional
+//	scored, final, err := b.EndTurn()                  // score, then next player
 //
 // GetValidPlacementsForPlayer and GetValidMeeplePlacementsForPlayer list the
-// legal moves, and DiscardTile swaps out a tile that fits nowhere.
+// legal moves, and DiscardUnplayableTile swaps out a tile that fits nowhere.
+// SetRNG before StartGame makes a game repeatable from its seed.
 //
 // Tiles come from a catalog: a map of tile definitions with how many of each
 // are in the bag. The built-in "starter" catalog is a complete 72-tile set;

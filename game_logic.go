@@ -3,6 +3,7 @@ package tileengine
 import (
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
 	"time"
 )
@@ -413,6 +414,7 @@ type GameBoard struct {
 	ValidPlacements       map[string][]ValidPlacement `json:"validPlacements,omitempty"`
 	ValidMeeplePlacements []int                       `json:"validMeeplePlacements,omitempty"`
 	rng                   *rand.Rand                  `json:"-"` // Optional RNG for deterministic testing
+	dealtPile             []string                    `json:"-"` // the pile as NewGameBoardWithConfig dealt it, so SetRNG can tell it was not changed
 }
 
 // FeatureGroup represents a single connected feature (e.g., a city or road)
@@ -579,7 +581,20 @@ func (f *FieldScoringEvent) isScoringEvent()                     {}
 
 // RebuildFeatureMap scans the board and builds up connected features
 func (gb *GameBoard) RebuildFeatureMap() FeatureMap {
-	featureMap := make(FeatureMap)
+	groups := gb.featuresInBoardOrder()
+	featureMap := make(FeatureMap, len(groups))
+	for _, group := range groups {
+		featureMap[group.ID] = group
+	}
+	return featureMap
+}
+
+// featuresInBoardOrder is RebuildFeatureMap as a list, in a fixed order:
+// by the first zone of each feature in tile placement order, then zone
+// order. Scoring walks this list, so a turn that scores several features
+// always reports them in the same order.
+func (gb *GameBoard) featuresInBoardOrder() []*FeatureGroup {
+	var groups []*FeatureGroup
 	seen := make(map[string]bool)
 
 	for _, placed := range gb.Tiles {
@@ -592,10 +607,38 @@ func (gb *GameBoard) RebuildFeatureMap() FeatureMap {
 			for _, v := range visited {
 				seen[v] = true
 			}
-			featureMap[group.ID] = group
+			groups = append(groups, group)
 		}
 	}
-	return featureMap
+	return groups
+}
+
+// majorityOwners lists the players with the most meeples in meepleCounts,
+// in turn order, so tied owners are always scored in the same order.
+func (gb *GameBoard) majorityOwners(meepleCounts map[string]int) []string {
+	max := 0
+	for _, count := range meepleCounts {
+		if count > max {
+			max = count
+		}
+	}
+	var owners []string
+	listed := make(map[string]bool, len(meepleCounts))
+	for _, playerID := range gb.Order {
+		if meepleCounts[playerID] == max && max > 0 {
+			owners = append(owners, playerID)
+			listed[playerID] = true
+		}
+	}
+	// Anyone not in the turn order (not reachable in normal play) follows, by ID.
+	var rest []string
+	for playerID, count := range meepleCounts {
+		if count == max && !listed[playerID] {
+			rest = append(rest, playerID)
+		}
+	}
+	sort.Strings(rest)
+	return append(owners, rest...)
 }
 
 // exploreFeature performs a flood fill from the starting zone to collect connected zones
@@ -723,6 +766,20 @@ func (gb *GameBoard) nextUnusedColor() string {
 	return PlayerColors[len(gb.Players)%len(PlayerColors)]
 }
 
+// NewGame is NewGameBoardWithConfig that returns an error, instead of
+// panicking, when the config names no catalog or one that isn't registered.
+func NewGame(creatorID string, config GameConfig) (*GameBoard, error) {
+	if config.TileCatalogID == "" {
+		return nil, fmt.Errorf("TileCatalogID is required in GameConfig")
+	}
+	if _, err := GetTileCatalog(config.TileCatalogID); err != nil {
+		return nil, err
+	}
+	return NewGameBoardWithConfig(creatorID, config), nil
+}
+
+// NewGameBoardWithConfig creates a board. It panics if config names no
+// catalog or an unregistered one; use NewGame to get an error instead.
 func NewGameBoardWithConfig(creatorID string, config GameConfig) *GameBoard {
 	// Look up catalog from registry
 	catalogID := config.TileCatalogID
@@ -733,21 +790,13 @@ func NewGameBoardWithConfig(creatorID string, config GameConfig) *GameBoard {
 	catalogInfo := MustGetTileCatalog(catalogID)
 	catalog := catalogInfo.Tiles
 
-	tileIDs := make([]string, 0, len(catalog))
-	for id, tile := range catalog {
-		count := tile.Count
-		if count <= 0 {
-			count = 1
-		}
-		for i := 0; i < count; i++ {
-			tileIDs = append(tileIDs, id)
-		}
-	}
+	tileIDs := newDrawPile(catalog)
 	rand.Shuffle(len(tileIDs), func(i, j int) {
 		tileIDs[i], tileIDs[j] = tileIDs[j], tileIDs[i]
 	})
 
 	return &GameBoard{
+		dealtPile:      slices.Clone(tileIDs),
 		State:          GameStateWaiting,
 		tileMap:        make(map[string]PlacedTile),
 		Tiles:          []PlacedTile{},
@@ -764,7 +813,31 @@ func NewGameBoardWithConfig(creatorID string, config GameConfig) *GameBoard {
 	}
 }
 
-// DrawTile draws a tile from the draw pile
+// newDrawPile lists every tile in the catalog Count times, in a fixed order
+// (sorted by ID), so that a seeded shuffle always gives the same pile.
+func newDrawPile(catalog map[string]Tile) []string {
+	ids := make([]string, 0, len(catalog))
+	for id := range catalog {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	pile := make([]string, 0, len(ids))
+	for _, id := range ids {
+		count := catalog[id].Count
+		if count <= 0 {
+			count = 1
+		}
+		for i := 0; i < count; i++ {
+			pile = append(pile, id)
+		}
+	}
+	return pile
+}
+
+// DrawTile removes the top tile from the draw pile without giving it to anyone.
+//
+// Deprecated: the tile is lost. Racks are filled for you by StartGame,
+// PlaceTile and DiscardTile; nothing in a normal game needs to call this.
 func (gb *GameBoard) DrawTile() error {
 	if len(gb.DrawPile) == 0 {
 		return fmt.Errorf("no more tiles to draw")
@@ -1201,6 +1274,17 @@ func (gb *GameBoard) AdvanceTurn() []ScoringEvent {
 	return nil // No scoring events in normal turn advancement
 }
 
+// PlaceTile places tile for the current player.
+//
+// In a started game the tile must match, zone for zone, a tile in the
+// current player's rack with the same ID, turned by tile.Rotation (0, 90,
+// 180 or 270): same edges, feature types, centre flags, shields and X/Y
+// positions. The board stores its own copy of that rack tile, not the value
+// passed in. If the rack is empty (not reachable in normal play) the rack
+// and shape checks are skipped, as before.
+//
+// Deprecated: use PlaceTileByID, which also checks whose turn it is.
+// PlaceTile cannot tell who is calling.
 func (gb *GameBoard) PlaceTile(coord Coord, tile Tile) error {
 	if gb.Turn.Phase != PhasePlace {
 		return fmt.Errorf("cannot place tile during phase: %s", gb.Turn.Phase)
@@ -1212,20 +1296,33 @@ func (gb *GameBoard) PlaceTile(coord Coord, tile Tile) error {
 
 	// Apply validations for properly started games
 	if gb.State == GameStatePlaying && len(gb.Order) > 0 && len(gb.Players) > 0 {
-		if !gb.IsPlayersTurn(gb.Turn.PlayerID) {
-			return fmt.Errorf("not your turn")
-		}
-
-		if err := gb.CanPlaceTileAt(coord, tile); err != nil {
-			return err
-		}
-
-		// Remove tile from player's rack if they have tiles
 		player := gb.Players[gb.Turn.PlayerID]
-		if len(player.TileRack) > 0 {
-			if err := gb.RemoveTileFromRack(gb.Turn.PlayerID, tile.ID); err != nil {
-				return fmt.Errorf("tile not available in your rack: %v", err)
+		if player == nil || len(player.TileRack) == 0 {
+			// Nothing in the rack to check the tile against; only the board
+			// rules apply. Not reachable in normal play.
+			if err := gb.CanPlaceTileAt(coord, tile); err != nil {
+				return err
 			}
+		} else {
+			index, own, err := matchRack(player.TileRack, tile)
+			if index == -1 && err == nil {
+				// No tile with this ID in the rack: report the board rules
+				// first, as before, then the rack.
+				if err := gb.CanPlaceTileAt(coord, tile); err != nil {
+					return err
+				}
+				return fmt.Errorf("tile not available in your rack: tile not found in player's rack: %s", tile.ID)
+			}
+			if err != nil {
+				return err
+			}
+			if err := gb.CanPlaceTileAt(coord, own); err != nil {
+				return err
+			}
+			// Remove exactly the rack tile that matched, then refill.
+			player.TileRack = append(player.TileRack[:index], player.TileRack[index+1:]...)
+			gb.FillPlayerTileRack(gb.Turn.PlayerID)
+			tile = own
 		}
 	}
 
@@ -1242,6 +1339,82 @@ func (gb *GameBoard) PlaceTile(coord Coord, tile Tile) error {
 
 	_ = gb.AdvanceTurn() // Ignore any end-game scoring events here
 	return nil
+}
+
+// PlaceTileByID places a tile from playerID's rack at coord, turned
+// clockwise by rotation degrees (0, 90, 180 or 270). The tile's shape comes
+// from the player's rack (the first rack tile with that ID), never from the
+// caller, and the call fails unless it is playerID's turn. Prefer it to
+// PlaceTile.
+func (gb *GameBoard) PlaceTileByID(playerID string, coord Coord, tileID string, rotation int) error {
+	if gb.State != GameStatePlaying {
+		return fmt.Errorf("game is not in progress")
+	}
+	if !gb.IsPlayersTurn(playerID) {
+		return fmt.Errorf("not your turn")
+	}
+	if rotation%90 != 0 || rotation < 0 || rotation >= 360 {
+		return fmt.Errorf("rotation must be 0, 90, 180 or 270, not %d", rotation)
+	}
+	player, ok := gb.Players[playerID]
+	if !ok {
+		return fmt.Errorf("player not found: %s", playerID)
+	}
+	for _, t := range player.TileRack {
+		if t.ID == tileID {
+			return gb.PlaceTile(coord, t.Rotated(rotation))
+		}
+	}
+	return fmt.Errorf("tile not in your rack: %s", tileID)
+}
+
+// matchRack finds the rack tile that tile is a turned copy of. It returns
+// the rack index and the board's own copy of that tile at the normalised
+// rotation; index -1 with a nil error means no rack tile has tile.ID.
+// Several rack tiles may share an ID (catalog keys can differ from IDs);
+// any one whose shape matches is accepted.
+func matchRack(rack []Tile, tile Tile) (int, Tile, error) {
+	rotation := ((tile.Rotation % 360) + 360) % 360
+	if rotation%90 != 0 {
+		return -1, Tile{}, fmt.Errorf("tile %s: rotation must be 0, 90, 180 or 270, not %d", tile.ID, tile.Rotation)
+	}
+	seen := false
+	for i, r := range rack {
+		if r.ID != tile.ID {
+			continue
+		}
+		seen = true
+		own := r.Rotated(rotation - r.Rotation)
+		own.Rotation = rotation
+		if sameShape(own, tile) {
+			return i, own, nil
+		}
+	}
+	if seen {
+		return -1, Tile{}, fmt.Errorf("tile %s does not match the tile in your rack", tile.ID)
+	}
+	return -1, Tile{}, nil
+}
+
+// sameShape reports whether two tiles have the same zones: edges, feature
+// types, centre flags, positions and shields.
+func sameShape(a, b Tile) bool {
+	if len(a.Zones) != len(b.Zones) {
+		return false
+	}
+	for i, z := range a.Zones {
+		o := b.Zones[i]
+		if o.Type != z.Type || o.Center != z.Center || o.X != z.X || o.Y != z.Y || !slices.Equal(o.Edges, z.Edges) {
+			return false
+		}
+		if (o.Bonus == nil) != (z.Bonus == nil) {
+			return false
+		}
+		if o.Bonus != nil && *o.Bonus != *z.Bonus {
+			return false
+		}
+	}
+	return true
 }
 
 // EndTurn finishes the current player's turn once their tile is down,
@@ -1291,7 +1464,38 @@ func (gb *GameBoard) PlaceMeeple(coord Coord, zoneIndex int, playerID string) er
 
 // DiscardTile discards a specific tile from the player's rack and replaces it with a new one from the draw pile
 // Only allowed if the player has no valid placements available
+//
+// Deprecated: use DiscardUnplayableTile. When the draw pile is empty,
+// DiscardTile leaves the player with an empty rack in the place phase and
+// nothing moves the game on. Its behaviour is unchanged otherwise.
 func (gb *GameBoard) DiscardTile(playerID string, tileID string) error {
+	return gb.discardTile(playerID, tileID)
+}
+
+// DiscardUnplayableTile discards a tile that fits nowhere and replaces it
+// from the draw pile, like DiscardTile. If the draw pile is empty, so the
+// rack is left empty, the turn passes to the next player instead, or the
+// game ends if no one has a tile left; final then holds the end-of-game
+// scoring (it is nil otherwise).
+func (gb *GameBoard) DiscardUnplayableTile(playerID string, tileID string) (final []ScoringEvent, err error) {
+	if err := gb.discardTile(playerID, tileID); err != nil {
+		return nil, err
+	}
+	if len(gb.Players[playerID].TileRack) > 0 {
+		return nil, nil
+	}
+	// Nothing left to play this turn: pass, as EndTurn would.
+	gb.ValidPlacements = nil
+	gb.LastPlacedTile = nil
+	gb.Turn.Phase = PhaseEnd
+	final = gb.AdvanceTurn()
+	if gb.State == GameStatePlaying {
+		gb.AdvanceTurn() // draw -> place
+	}
+	return final, nil
+}
+
+func (gb *GameBoard) discardTile(playerID string, tileID string) error {
 	if !gb.IsPlayersTurn(playerID) {
 		return fmt.Errorf("not your turn")
 	}
@@ -1349,7 +1553,7 @@ func (t Tile) Rotated(degrees int) Tile {
 		return t
 	}
 	rotated := t
-	rotated.Rotation = rotation
+	rotated.Rotation = ((t.Rotation+rotation)%360 + 360) % 360 // rotations add up when chained; always 0-270
 	rotated.Zones = make([]FeatureZone, len(t.Zones))
 
 	for i, zone := range t.Zones {
@@ -1460,11 +1664,26 @@ func (gb *GameBoard) RebuildTileMap() {
 	}
 }
 
-// SetRNG sets a deterministic random number generator for this board.
-// If set, it will be used for randomization in StartGame() instead of the global rand.
-// This is useful for deterministic testing. If nil, the global rand is used.
+// SetRNG sets the random number generator for this board. StartGame uses
+// it for the turn order. Call it before StartGame: if the draw pile is still
+// exactly as NewGameBoard dealt it, SetRNG also shuffles it again with rng,
+// so the same seed always gives the same game. A pile you have changed or
+// arranged yourself is never reshuffled. If nil, the global rand is used.
 func (gb *GameBoard) SetRNG(rng *rand.Rand) {
 	gb.rng = rng
+	if rng == nil || gb.State != GameStateWaiting || len(gb.Tiles) > 0 || gb.TileCatalog == nil {
+		return
+	}
+	if gb.dealtPile == nil || !slices.Equal(gb.DrawPile, gb.dealtPile) {
+		return // not the pile this board dealt; leave it alone
+	}
+	pile := newDrawPile(gb.TileCatalog)
+	if len(pile) != len(gb.DrawPile) {
+		return
+	}
+	rng.Shuffle(len(pile), func(i, j int) { pile[i], pile[j] = pile[j], pile[i] })
+	gb.DrawPile = pile
+	gb.dealtPile = slices.Clone(pile)
 }
 
 func (gb *GameBoard) StartGame() error {
@@ -1531,7 +1750,11 @@ func (gb *GameBoard) GetWinners() []string {
 	maxScore := -1
 	var winners []string
 
-	for playerID, player := range gb.Players {
+	for _, playerID := range gb.Order {
+		player, ok := gb.Players[playerID]
+		if !ok {
+			continue
+		}
 		if player.TotalScore > maxScore {
 			maxScore = player.TotalScore
 			winners = []string{playerID}
@@ -1682,10 +1905,9 @@ func (gb *GameBoard) ScoreCompletedFeatures() []ScoringEvent {
 		gb.ScoredFeatures = make(map[string]bool)
 	}
 
-	featureMap := gb.RebuildFeatureMap()
 	var scoringEvents []ScoringEvent
 
-	for _, group := range featureMap {
+	for _, group := range gb.featuresInBoardOrder() {
 		// Skip already scored features
 		if gb.ScoredFeatures[group.ID] {
 			continue
@@ -1719,21 +1941,8 @@ func (gb *GameBoard) ScoreCompletedFeatures() []ScoringEvent {
 			continue // no meeples → no one scores
 		}
 
-		// Find max count
-		max := 0
-		for _, count := range meepleCounts {
-			if count > max {
-				max = count
-			}
-		}
-
-		// Collect players with majority
-		var majorityOwners []string
-		for playerID, count := range meepleCounts {
-			if count == max {
-				majorityOwners = append(majorityOwners, playerID)
-			}
-		}
+		// Collect players with majority, in turn order
+		majorityOwners := gb.majorityOwners(meepleCounts)
 
 		// Score it
 		points := 0
@@ -1843,18 +2052,18 @@ func (gb *GameBoard) ScoreIncompleteFeatures() []ScoringEvent {
 		gb.ScoredFeatures = make(map[string]bool)
 	}
 
-	featureMap := gb.RebuildFeatureMap()
+	features := gb.featuresInBoardOrder()
 	var scoringEvents []ScoringEvent
 
 	// Pre-compute completed cities once for field scoring optimization
 	completedCities := make([]*FeatureGroup, 0)
-	for _, feature := range featureMap {
+	for _, feature := range features {
 		if feature.Type == FeatureCity && gb.IsCityComplete(feature) {
 			completedCities = append(completedCities, feature)
 		}
 	}
 
-	for _, group := range featureMap {
+	for _, group := range features {
 		if gb.ScoredFeatures[group.ID] {
 			continue
 		}
@@ -1901,19 +2110,8 @@ func (gb *GameBoard) ScoreIncompleteFeatures() []ScoringEvent {
 			continue
 		}
 
-		// Majority scoring
-		max := 0
-		for _, count := range meepleCounts {
-			if count > max {
-				max = count
-			}
-		}
-		var majorityOwners []string
-		for playerID, count := range meepleCounts {
-			if count == max {
-				majorityOwners = append(majorityOwners, playerID)
-			}
-		}
+		// Majority scoring, owners in turn order
+		majorityOwners := gb.majorityOwners(meepleCounts)
 
 		// Apply scoring to players and create scoring events (only if points > 0)
 		if points > 0 {
@@ -1987,29 +2185,6 @@ func (gb *GameBoard) ScoreIncompleteFeatures() []ScoringEvent {
 	}
 
 	return scoringEvents
-}
-
-// scoreFieldGroup calculates the score for a field group based on completed cities it touches
-// Fields score 3 points for each completed city they are adjacent to
-func (gb *GameBoard) scoreFieldGroup(fieldGroup *FeatureGroup) int {
-	if fieldGroup.Type != FeatureField {
-		return 0
-	}
-
-	// Find all completed cities
-	allFeatures := gb.RebuildFeatureMap()
-	completedCities := make([]*FeatureGroup, 0)
-
-	for _, feature := range allFeatures {
-		if feature.Type == FeatureCity && gb.IsCityComplete(feature) {
-			completedCities = append(completedCities, feature)
-		}
-	}
-
-	// Use the optimized helper method
-	touchedCities := gb.getTouchedCompletedCitiesFrom(fieldGroup, completedCities)
-
-	return len(touchedCities) * gb.scoring().FieldCity
 }
 
 // getTouchedCompletedCitiesFrom returns completed cities that the field touches, using pre-computed completed cities

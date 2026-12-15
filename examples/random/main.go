@@ -36,15 +36,15 @@ func main() {
 
 	for b.State == tileengine.GameStatePlaying {
 		pid := b.Turn.PlayerID
-		held := b.Players[pid].TileRack[0]
-		options := b.GetValidPlacementsForPlayer()[held.ID]
+		held := b.Players[pid].TileRack[0].ID
+		options := b.GetValidPlacementsForPlayer()[held]
 		if len(options) == 0 {
-			must(b.DiscardTile(pid, held.ID)) // fits nowhere: swap it
+			_, err := b.DiscardUnplayableTile(pid, held) // fits nowhere: swap it, or pass if the bag is empty
+			must(err)
 			continue
 		}
 		spot := options[rng.Intn(len(options))]
-		tile, _ := tileengine.GetTileByID(b.TileCatalog, held.ID)
-		must(b.PlaceTile(spot.Coord, tile.Rotated(spot.Rotations[rng.Intn(len(spot.Rotations))])))
+		must(b.PlaceTileByID(pid, spot.Coord, held, spot.Rotations[rng.Intn(len(spot.Rotations))]))
 
 		if zones := b.GetValidMeeplePlacementsForPlayer(); len(zones) > 0 && rng.Float64() < 0.35 {
 			must(b.PlaceMeeple(spot.Coord, zones[rng.Intn(len(zones))], pid))
