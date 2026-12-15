@@ -63,10 +63,14 @@ calling.)
 If the tile in hand fits nowhere, `DiscardUnplayableTile(pid, held)` swaps it
 for the next one in the bag. When the bag is empty the turn passes instead, and
 if that was the last tile in play the game ends and the end-of-game scoring is
-returned.
+returned. (The older `DiscardTile` still works the way it always has, but is
+deprecated: with the bag empty it leaves the player with no tile and the game
+doesn't move on.)
 
 For a repeatable game, set the random generator before `StartGame`: the same
-seed then gives the same draw pile and turn order.
+seed then gives the same draw pile and turn order. `SetRNG` only reshuffles a
+pile that is still exactly as `NewGameBoard` dealt it; a pile you have stacked
+or changed yourself is left as it is.
 
 ```go
 b.SetRNG(rand.New(rand.NewSource(seed)))

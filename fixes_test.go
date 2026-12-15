@@ -35,21 +35,117 @@ func TestPlaceTileRejectsChangedShape(t *testing.T) {
 	forged := Tile{ID: held.ID, Zones: []FeatureZone{{Type: FeatureMonastery, Center: true, X: 50, Y: 50}}}
 	err := b.PlaceTile(Coord{0, 0}, forged)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "does not match the catalog")
+	assert.Contains(t, err.Error(), "does not match the tile in your rack")
 
 	// A real catalog tile, rotated, is still accepted by the old call.
 	real, _ := GetTileByID(b.TileCatalog, held.ID)
 	assert.NoError(t, b.PlaceTile(Coord{0, 0}, real.Rotated(90)))
 }
 
+// rackOf gives the current player exactly these catalog tiles.
+func rackOf(b *GameBoard, ids ...string) {
+	var rack []Tile
+	for _, id := range ids {
+		rack = append(rack, b.TileCatalog[id])
+	}
+	b.Players[b.Turn.PlayerID].TileRack = rack
+}
+
 func TestPlaceTileRejectsEdgesThatDisagreeWithRotation(t *testing.T) {
 	b := startedBoard(t, 1)
-	real, _ := GetTileByID(b.TileCatalog, heldTile(b).ID)
-	turned := real.Rotated(90)
+	rackOf(b, "tile-D") // city on one side only, so every rotation differs
+	turned := b.TileCatalog["tile-D"].Rotated(90)
 	turned.Rotation = 0 // claims to be unrotated but its edges are turned
-	if len(real.Zones[0].Edges) > 0 && real.Zones[0].Edges[0] != turned.Zones[0].Edges[0] {
-		assert.Error(t, b.PlaceTile(Coord{0, 0}, turned))
+	assert.ErrorContains(t, b.PlaceTile(Coord{0, 0}, turned), "does not match")
+	turned.Rotation = 90
+	assert.NoError(t, b.PlaceTile(Coord{0, 0}, turned))
+}
+
+func TestPlaceTileRejectsQuarterlessRotation(t *testing.T) {
+	b := startedBoard(t, 1)
+	rackOf(b, "tile-D")
+	crooked := b.TileCatalog["tile-D"]
+	crooked.Rotation = 45 // edges unrotated, as RotateSegment leaves them for 45
+	assert.ErrorContains(t, b.PlaceTile(Coord{0, 0}, crooked), "rotation must be 0, 90, 180 or 270")
+	assert.Empty(t, b.Tiles)
+}
+
+func TestPlaceTileRejectsMovedPositions(t *testing.T) {
+	b := startedBoard(t, 1)
+	rackOf(b, "tile-D")
+	moved := b.TileCatalog["tile-D"].Rotated(90)
+	moved.Zones = append([]FeatureZone(nil), moved.Zones...)
+	moved.Zones[0].X += 10 // meeple spot moved
+	assert.ErrorContains(t, b.PlaceTile(Coord{0, 0}, moved), "does not match")
+
+	rackOf(b, "tile-C") // has a shield
+	shield := b.TileCatalog["tile-C"].Rotated(0)
+	shield.Zones = append([]FeatureZone(nil), shield.Zones...)
+	bonus := *shield.Zones[0].Bonus
+	bonus.X += 5
+	shield.Zones[0].Bonus = &bonus
+	assert.ErrorContains(t, b.PlaceTile(Coord{0, 0}, shield), "does not match")
+}
+
+func TestPlaceTileStoresItsOwnCopy(t *testing.T) {
+	b := startedBoard(t, 1)
+	rackOf(b, "tile-D")
+	given := b.TileCatalog["tile-D"].Rotated(90)
+	given.Rotation = -270 // same as 90
+	given.Count = 99
+	require.NoError(t, b.PlaceTile(Coord{0, 0}, given))
+	placed, _ := b.TileAt(Coord{0, 0})
+	assert.Equal(t, 90, placed.Tile.Rotation)
+	assert.Equal(t, b.TileCatalog["tile-D"].Count, placed.Tile.Count)
+	assert.Equal(t, b.TileCatalog["tile-D"].Rotated(90).Zones, placed.Tile.Zones)
+}
+
+// Catalog keys may differ from tile IDs, so two keys can share an ID with
+// different shapes. The shape must come from the rack, not an ID lookup.
+func TestSharedIDsUseTheRackTile(t *testing.T) {
+	starter := StarterCatalog()
+	monastery, city := starter["tile-B"], starter["tile-E"]
+	monastery.ID, city.ID = "dup", "dup"
+	monastery.Count, city.Count = 6, 6
+	RegisterTileCatalog(&TileCatalogInfo{ID: "shared-ids-test", Tiles: map[string]Tile{"dup-monastery": monastery, "dup-city": city}})
+	cfg := DefaultGameConfig()
+	cfg.TileCatalogID = "shared-ids-test"
+	cfg.TileLookahead = 2
+
+	for _, key := range []string{"dup-monastery", "dup-city"} {
+		b, err := NewGame("p1", cfg)
+		require.NoError(t, err)
+		require.NoError(t, b.AddPlayer("p1", "Alice"))
+		require.NoError(t, b.AddPlayer("p2", "Bob"))
+		require.NoError(t, b.StartGame())
+		me := b.Turn.PlayerID
+		b.Players[me].TileRack = []Tile{b.TileCatalog[key]}
+		require.NoError(t, b.PlaceTileByID(me, Coord{0, 0}, "dup", 0))
+		placed, _ := b.TileAt(Coord{0, 0})
+		assert.Equal(t, b.TileCatalog[key].Zones, placed.Tile.Zones, key)
 	}
+
+	// With both shapes in one rack, PlaceTile accepts either and removes
+	// exactly the one played.
+	b, err := NewGame("p1", cfg)
+	require.NoError(t, err)
+	require.NoError(t, b.AddPlayer("p1", "Alice"))
+	require.NoError(t, b.AddPlayer("p2", "Bob"))
+	require.NoError(t, b.StartGame())
+	me := b.Turn.PlayerID
+	b.DrawPile = nil // so the rack isn't refilled
+	b.Players[me].TileRack = []Tile{b.TileCatalog["dup-monastery"], b.TileCatalog["dup-city"]}
+	require.NoError(t, b.PlaceTile(Coord{0, 0}, b.TileCatalog["dup-city"]))
+	require.Len(t, b.Players[me].TileRack, 1)
+	assert.Equal(t, b.TileCatalog["dup-monastery"].Zones, b.Players[me].TileRack[0].Zones)
+}
+
+func TestRotatedNeverNegative(t *testing.T) {
+	tile := StarterCatalog()["tile-D"]
+	tile.Rotation = -180 // e.g. from JSON
+	assert.Equal(t, 270, tile.Rotated(90).Rotation)
+	tile.Rotation = -450
+	assert.Equal(t, 180, tile.Rotated(270).Rotation)
 }
 
 func TestPlaceTileByID(t *testing.T) {
@@ -133,6 +229,19 @@ func TestSetRNGLeavesHandBuiltPileAlone(t *testing.T) {
 	b.DrawPile = []string{"tile-A", "tile-B"}
 	b.SetRNG(rand.New(rand.NewSource(1)))
 	assert.Equal(t, []string{"tile-A", "tile-B"}, b.DrawPile)
+
+	// A whole catalog stacked in a chosen order (a tutorial deck, say) is
+	// the same length as a dealt pile, and must still be left alone.
+	b = NewGameBoard("x")
+	stacked := newDrawPile(b.TileCatalog) // sorted by ID: a deliberate order
+	b.DrawPile = append([]string(nil), stacked...)
+	b.SetRNG(rand.New(rand.NewSource(1)))
+	assert.Equal(t, stacked, b.DrawPile)
+
+	// The same holds for a board built by hand, which has no dealt pile.
+	hand := &GameBoard{State: GameStateWaiting, TileCatalog: StarterCatalog(), DrawPile: append([]string(nil), stacked...), Players: map[string]*Player{}}
+	hand.SetRNG(rand.New(rand.NewSource(1)))
+	assert.Equal(t, stacked, hand.DrawPile)
 }
 
 // lastTileUnplayable sets up a board where the current player's only tile
@@ -168,11 +277,34 @@ func TestLastDiscardEndsGame(t *testing.T) {
 func TestLastDiscardPassesTurn(t *testing.T) {
 	b := lastTileUnplayable(t, true)
 	me := b.Turn.PlayerID
-	require.NoError(t, b.DiscardTile(me, "tile-C")) // old call behaves the same
+	final, err := b.DiscardUnplayableTile(me, "tile-C")
+	require.NoError(t, err)
+	assert.Nil(t, final)
 	assert.Equal(t, GameStatePlaying, b.State)
 	assert.NotEqual(t, me, b.Turn.PlayerID)
 	assert.Equal(t, PhasePlace, b.Turn.Phase)
 	assert.NotEmpty(t, b.GetValidPlacementsForPlayer())
+}
+
+// DiscardTile keeps its old behaviour: the player stays in the place phase,
+// even with an empty rack.
+func TestDiscardTileUnchanged(t *testing.T) {
+	b := lastTileUnplayable(t, true)
+	me := b.Turn.PlayerID
+	require.NoError(t, b.DiscardTile(me, "tile-C"))
+	assert.Equal(t, GameStatePlaying, b.State)
+	assert.Equal(t, me, b.Turn.PlayerID)
+	assert.Equal(t, PhasePlace, b.Turn.Phase)
+	assert.Empty(t, b.Players[me].TileRack)
+
+	// With tiles left in the bag it swaps, as it always did.
+	b = lastTileUnplayable(t, true)
+	me = b.Turn.PlayerID
+	b.DrawPile = []string{"tile-B"}
+	require.NoError(t, b.DiscardTile(me, "tile-C"))
+	assert.Equal(t, me, b.Turn.PlayerID)
+	require.Len(t, b.Players[me].TileRack, 1)
+	assert.Equal(t, "tile-B", b.Players[me].TileRack[0].ID)
 }
 
 func TestWinnersFollowTurnOrder(t *testing.T) {

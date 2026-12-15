@@ -3,6 +3,7 @@ package tileengine
 import (
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
 	"time"
 )
@@ -413,6 +414,7 @@ type GameBoard struct {
 	ValidPlacements       map[string][]ValidPlacement `json:"validPlacements,omitempty"`
 	ValidMeeplePlacements []int                       `json:"validMeeplePlacements,omitempty"`
 	rng                   *rand.Rand                  `json:"-"` // Optional RNG for deterministic testing
+	dealtPile             []string                    `json:"-"` // the pile as NewGameBoardWithConfig dealt it, so SetRNG can tell it was not changed
 }
 
 // FeatureGroup represents a single connected feature (e.g., a city or road)
@@ -753,6 +755,7 @@ func NewGameBoardWithConfig(creatorID string, config GameConfig) *GameBoard {
 	})
 
 	return &GameBoard{
+		dealtPile:      slices.Clone(tileIDs),
 		State:          GameStateWaiting,
 		tileMap:        make(map[string]PlacedTile),
 		Tiles:          []PlacedTile{},
@@ -1232,9 +1235,15 @@ func (gb *GameBoard) AdvanceTurn() []ScoringEvent {
 
 // PlaceTile places tile for the current player.
 //
-// Deprecated: use PlaceTileByID, which checks whose turn it is and takes the
-// tile's shape from the catalog. PlaceTile now also rejects a tile whose
-// shape differs from the catalog, but it cannot tell who is calling.
+// In a started game the tile must match, zone for zone, a tile in the
+// current player's rack with the same ID, turned by tile.Rotation (0, 90,
+// 180 or 270): same edges, feature types, centre flags, shields and X/Y
+// positions. The board stores its own copy of that rack tile, not the value
+// passed in. If the rack is empty (not reachable in normal play) the rack
+// and shape checks are skipped, as before.
+//
+// Deprecated: use PlaceTileByID, which also checks whose turn it is.
+// PlaceTile cannot tell who is calling.
 func (gb *GameBoard) PlaceTile(coord Coord, tile Tile) error {
 	if gb.Turn.Phase != PhasePlace {
 		return fmt.Errorf("cannot place tile during phase: %s", gb.Turn.Phase)
@@ -1246,20 +1255,33 @@ func (gb *GameBoard) PlaceTile(coord Coord, tile Tile) error {
 
 	// Apply validations for properly started games
 	if gb.State == GameStatePlaying && len(gb.Order) > 0 && len(gb.Players) > 0 {
-		if err := gb.matchesCatalog(tile); err != nil {
-			return err
-		}
-
-		if err := gb.CanPlaceTileAt(coord, tile); err != nil {
-			return err
-		}
-
-		// Remove tile from player's rack if they have tiles
 		player := gb.Players[gb.Turn.PlayerID]
-		if len(player.TileRack) > 0 {
-			if err := gb.RemoveTileFromRack(gb.Turn.PlayerID, tile.ID); err != nil {
-				return fmt.Errorf("tile not available in your rack: %v", err)
+		if player == nil || len(player.TileRack) == 0 {
+			// Nothing in the rack to check the tile against; only the board
+			// rules apply. Not reachable in normal play.
+			if err := gb.CanPlaceTileAt(coord, tile); err != nil {
+				return err
 			}
+		} else {
+			index, own, err := matchRack(player.TileRack, tile)
+			if index == -1 && err == nil {
+				// No tile with this ID in the rack: report the board rules
+				// first, as before, then the rack.
+				if err := gb.CanPlaceTileAt(coord, tile); err != nil {
+					return err
+				}
+				return fmt.Errorf("tile not available in your rack: tile not found in player's rack: %s", tile.ID)
+			}
+			if err != nil {
+				return err
+			}
+			if err := gb.CanPlaceTileAt(coord, own); err != nil {
+				return err
+			}
+			// Remove exactly the rack tile that matched, then refill.
+			player.TileRack = append(player.TileRack[:index], player.TileRack[index+1:]...)
+			gb.FillPlayerTileRack(gb.Turn.PlayerID)
+			tile = own
 		}
 	}
 
@@ -1280,8 +1302,9 @@ func (gb *GameBoard) PlaceTile(coord Coord, tile Tile) error {
 
 // PlaceTileByID places a tile from playerID's rack at coord, turned
 // clockwise by rotation degrees (0, 90, 180 or 270). The tile's shape comes
-// from the game's catalog, never from the caller, and the call fails unless
-// it is playerID's turn. Prefer it to PlaceTile.
+// from the player's rack (the first rack tile with that ID), never from the
+// caller, and the call fails unless it is playerID's turn. Prefer it to
+// PlaceTile.
 func (gb *GameBoard) PlaceTileByID(playerID string, coord Coord, tileID string, rotation int) error {
 	if gb.State != GameStatePlaying {
 		return fmt.Errorf("game is not in progress")
@@ -1296,51 +1319,61 @@ func (gb *GameBoard) PlaceTileByID(playerID string, coord Coord, tileID string, 
 	if !ok {
 		return fmt.Errorf("player not found: %s", playerID)
 	}
-	inRack := false
 	for _, t := range player.TileRack {
 		if t.ID == tileID {
-			inRack = true
-			break
+			return gb.PlaceTile(coord, t.Rotated(rotation))
 		}
 	}
-	if !inRack {
-		return fmt.Errorf("tile not in your rack: %s", tileID)
-	}
-	tile, ok := GetTileByID(gb.TileCatalog, tileID)
-	if !ok {
-		return fmt.Errorf("tile ID not found in catalog: %s", tileID)
-	}
-	return gb.PlaceTile(coord, tile.Rotated(rotation))
+	return fmt.Errorf("tile not in your rack: %s", tileID)
 }
 
-// matchesCatalog reports an error if tile has the ID of a catalog tile but
-// not exactly its edges and feature types at tile.Rotation, so a caller
-// cannot pass in a catalog tile whose shape has been changed.
-func (gb *GameBoard) matchesCatalog(tile Tile) error {
-	want, ok := GetTileByID(gb.TileCatalog, tile.ID)
-	if !ok {
-		// Not a catalog tile (tests and hand-built boards do this). It can
-		// only come from a rack when the rack itself was edited, and
-		// PlaceTile still checks the rack.
-		return nil
+// matchRack finds the rack tile that tile is a turned copy of. It returns
+// the rack index and the board's own copy of that tile at the normalised
+// rotation; index -1 with a nil error means no rack tile has tile.ID.
+// Several rack tiles may share an ID (catalog keys can differ from IDs);
+// any one whose shape matches is accepted.
+func matchRack(rack []Tile, tile Tile) (int, Tile, error) {
+	rotation := ((tile.Rotation % 360) + 360) % 360
+	if rotation%90 != 0 {
+		return -1, Tile{}, fmt.Errorf("tile %s: rotation must be 0, 90, 180 or 270, not %d", tile.ID, tile.Rotation)
 	}
-	want = want.Rotated(tile.Rotation)
-	if len(want.Zones) != len(tile.Zones) {
-		return fmt.Errorf("tile %s does not match the catalog", tile.ID)
-	}
-	for i, z := range want.Zones {
-		got := tile.Zones[i]
-		if got.Type != z.Type || got.Center != z.Center || len(got.Edges) != len(z.Edges) ||
-			(got.Bonus == nil) != (z.Bonus == nil) || (got.Bonus != nil && got.Bonus.Type != z.Bonus.Type) {
-			return fmt.Errorf("tile %s does not match the catalog", tile.ID)
+	seen := false
+	for i, r := range rack {
+		if r.ID != tile.ID {
+			continue
 		}
-		for j, e := range z.Edges {
-			if got.Edges[j] != e {
-				return fmt.Errorf("tile %s does not match the catalog", tile.ID)
-			}
+		seen = true
+		own := r.Rotated(rotation - r.Rotation)
+		own.Rotation = rotation
+		if sameShape(own, tile) {
+			return i, own, nil
 		}
 	}
-	return nil
+	if seen {
+		return -1, Tile{}, fmt.Errorf("tile %s does not match the tile in your rack", tile.ID)
+	}
+	return -1, Tile{}, nil
+}
+
+// sameShape reports whether two tiles have the same zones: edges, feature
+// types, centre flags, positions and shields.
+func sameShape(a, b Tile) bool {
+	if len(a.Zones) != len(b.Zones) {
+		return false
+	}
+	for i, z := range a.Zones {
+		o := b.Zones[i]
+		if o.Type != z.Type || o.Center != z.Center || o.X != z.X || o.Y != z.Y || !slices.Equal(o.Edges, z.Edges) {
+			return false
+		}
+		if (o.Bonus == nil) != (z.Bonus == nil) {
+			return false
+		}
+		if o.Bonus != nil && *o.Bonus != *z.Bonus {
+			return false
+		}
+	}
+	return true
 }
 
 // EndTurn finishes the current player's turn once their tile is down,
@@ -1389,17 +1422,20 @@ func (gb *GameBoard) PlaceMeeple(coord Coord, zoneIndex int, playerID string) er
 }
 
 // DiscardTile discards a specific tile from the player's rack and replaces it with a new one from the draw pile
-// Only allowed if the player has no valid placements available. If the draw
-// pile is empty, so the rack is left empty, the turn passes to the next
-// player, or the game ends. Use DiscardUnplayableTile to get the end-of-game
-// scoring in that case.
+// Only allowed if the player has no valid placements available
+//
+// Deprecated: use DiscardUnplayableTile. When the draw pile is empty,
+// DiscardTile leaves the player with an empty rack in the place phase and
+// nothing moves the game on. Its behaviour is unchanged otherwise.
 func (gb *GameBoard) DiscardTile(playerID string, tileID string) error {
-	_, err := gb.DiscardUnplayableTile(playerID, tileID)
-	return err
+	return gb.discardTile(playerID, tileID)
 }
 
-// DiscardUnplayableTile is DiscardTile that also returns the end-of-game
-// scoring when the discard ends the game (final is nil otherwise).
+// DiscardUnplayableTile discards a tile that fits nowhere and replaces it
+// from the draw pile, like DiscardTile. If the draw pile is empty, so the
+// rack is left empty, the turn passes to the next player instead, or the
+// game ends if no one has a tile left; final then holds the end-of-game
+// scoring (it is nil otherwise).
 func (gb *GameBoard) DiscardUnplayableTile(playerID string, tileID string) (final []ScoringEvent, err error) {
 	if err := gb.discardTile(playerID, tileID); err != nil {
 		return nil, err
@@ -1476,7 +1512,7 @@ func (t Tile) Rotated(degrees int) Tile {
 		return t
 	}
 	rotated := t
-	rotated.Rotation = (t.Rotation + rotation) % 360 // rotations add up when chained
+	rotated.Rotation = ((t.Rotation+rotation)%360 + 360) % 360 // rotations add up when chained; always 0-270
 	rotated.Zones = make([]FeatureZone, len(t.Zones))
 
 	for i, zone := range t.Zones {
@@ -1587,26 +1623,26 @@ func (gb *GameBoard) RebuildTileMap() {
 	}
 }
 
-// SetRNG sets the random number generator for this board. Call it before
-// StartGame: if no tile has been dealt or placed yet, the draw pile is
-// shuffled again with rng, and StartGame uses it for the turn order, so the
-// same seed always gives the same game. If nil, the global rand is used.
+// SetRNG sets the random number generator for this board. StartGame uses
+// it for the turn order. Call it before StartGame: if the draw pile is still
+// exactly as NewGameBoard dealt it, SetRNG also shuffles it again with rng,
+// so the same seed always gives the same game. A pile you have changed or
+// arranged yourself is never reshuffled. If nil, the global rand is used.
 func (gb *GameBoard) SetRNG(rng *rand.Rand) {
 	gb.rng = rng
 	if rng == nil || gb.State != GameStateWaiting || len(gb.Tiles) > 0 || gb.TileCatalog == nil {
 		return
 	}
-	for _, p := range gb.Players {
-		if len(p.TileRack) > 0 {
-			return
-		}
+	if gb.dealtPile == nil || !slices.Equal(gb.DrawPile, gb.dealtPile) {
+		return // not the pile this board dealt; leave it alone
 	}
 	pile := newDrawPile(gb.TileCatalog)
 	if len(pile) != len(gb.DrawPile) {
-		return // the pile was set up by hand; leave it alone
+		return
 	}
 	rng.Shuffle(len(pile), func(i, j int) { pile[i], pile[j] = pile[j], pile[i] })
 	gb.DrawPile = pile
+	gb.dealtPile = slices.Clone(pile)
 }
 
 func (gb *GameBoard) StartGame() error {
