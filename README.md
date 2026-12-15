@@ -152,15 +152,25 @@ cfg.Scoring = &rules
 
 ## Saving and loading
 
-`GameBoard` marshals to JSON. The catalog isn't saved with it, only its ID, so
-after loading a game:
+`GameBoard` marshals to JSON. The tiles aren't saved with it, only the
+catalog's ID and any expansions the game uses, so after loading a game:
 
 ```go
 var b tileengine.GameBoard
-json.Unmarshal(data, &b)
-b.TileCatalog = tileengine.MustGetTileCatalog(b.Config.TileCatalogID).Tiles
+if err := json.Unmarshal(data, &b); err != nil {
+	return err
+}
+catalog, err := tileengine.CatalogFor(b.Config) // the catalog plus the game's expansions
+if err != nil {
+	return err
+}
+b.TileCatalog = catalog
 b.RebuildTileMap()
 ```
+
+Saves made before expansions existed load the same way. The older line,
+`b.TileCatalog = tileengine.MustGetTileCatalog(b.Config.TileCatalogID).Tiles`,
+still works for games without expansions.
 
 ## Status
 

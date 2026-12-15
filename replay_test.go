@@ -84,14 +84,21 @@ func replayEventLine(turn int, when string, e ScoringEvent) string {
 		len(zones), shortHash(zones), e.GetMeepleCoord().X, e.GetMeepleCoord().Y, e.GetMeepleZoneIndex())
 }
 
-// reloadBoard saves b to JSON and loads it the way the README says to.
-func reloadBoard(t *testing.T, b *GameBoard) *GameBoard {
+// reloadBoard saves b to JSON and loads it again, setting the catalog the
+// way the README says to (CatalogFor) or the way it used to
+// (MustGetTileCatalog). Both must give the same game.
+func reloadBoard(t *testing.T, b *GameBoard, withCatalogFor bool) *GameBoard {
 	t.Helper()
 	data, err := json.Marshal(b)
 	require.NoError(t, err)
 	var loaded GameBoard
 	require.NoError(t, json.Unmarshal(data, &loaded))
-	loaded.TileCatalog = MustGetTileCatalog(loaded.Config.TileCatalogID).Tiles
+	if withCatalogFor {
+		loaded.TileCatalog, err = CatalogFor(loaded.Config)
+		require.NoError(t, err)
+	} else {
+		loaded.TileCatalog = MustGetTileCatalog(loaded.Config.TileCatalogID).Tiles
+	}
 	loaded.RebuildTileMap()
 	return &loaded
 }
@@ -115,7 +122,7 @@ func playReplay(t *testing.T, s replaySetup) replayGame {
 	for b.State == GameStatePlaying {
 		require.Less(t, g.Turns+g.Discards, 1000, "game should end")
 		if s.SaveAt > 0 && g.Turns == s.SaveAt {
-			b = reloadBoard(t, b)
+			b = reloadBoard(t, b, s.Seed%2 == 1)
 		}
 		pid := b.Turn.PlayerID
 		rack := b.Players[pid].TileRack

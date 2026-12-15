@@ -30,6 +30,10 @@ type GameConfig struct {
 	TileCatalogID       string `json:"tileCatalogId,omitempty"`
 	// Scoring sets the points; nil means DefaultScoringRules.
 	Scoring *ScoringRules `json:"scoring,omitempty"`
+	// Expansions switches registered expansions on, in this order. Leave it
+	// empty for a game with the base catalog only; it is then left out of
+	// the saved JSON, as in saves made before expansions existed.
+	Expansions []ExpansionRef `json:"expansions,omitempty"`
 }
 
 // ScoringRules is how many points each feature is worth. "Open" values apply
@@ -505,7 +509,7 @@ type GameBoard struct {
 	LastPlacedTile        *Coord                      `json:"lastPlacedTile"`
 	TurnStartTime         *time.Time                  `json:"turnStartTime,omitempty"`
 	Winners               []string                    `json:"winners,omitempty"`
-	TileCatalog           map[string]Tile             `json:"-"` // Injected dependency, not serialized
+	TileCatalog           map[string]Tile             `json:"-"` // Not saved: set it from CatalogFor(Config) after loading
 	ValidPlacements       map[string][]ValidPlacement `json:"validPlacements,omitempty"`
 	ValidMeeplePlacements []int                       `json:"validMeeplePlacements,omitempty"`
 	rng                   *rand.Rand                  `json:"-"` // Optional RNG for deterministic testing
@@ -867,19 +871,22 @@ func (gb *GameBoard) nextUnusedColor() string {
 }
 
 // NewGame is NewGameBoardWithConfig that returns an error, instead of
-// panicking, when the config names no catalog or one that isn't registered.
+// panicking, when the config names no catalog or one that isn't registered,
+// or its expansions don't check out (see CatalogFor).
 func NewGame(creatorID string, config GameConfig) (*GameBoard, error) {
 	if config.TileCatalogID == "" {
 		return nil, fmt.Errorf("TileCatalogID is required in GameConfig")
 	}
-	if _, err := GetTileCatalog(config.TileCatalogID); err != nil {
+	if _, err := CatalogFor(config); err != nil {
 		return nil, err
 	}
 	return NewGameBoardWithConfig(creatorID, config), nil
 }
 
 // NewGameBoardWithConfig creates a board. It panics if config names no
-// catalog or an unregistered one; use NewGame to get an error instead.
+// catalog or an unregistered one, or its expansions don't check out; use
+// NewGame to get an error instead. The draw pile holds the catalog's tiles
+// and those of every expansion switched on.
 func NewGameBoardWithConfig(creatorID string, config GameConfig) *GameBoard {
 	// Look up catalog from registry
 	catalogID := config.TileCatalogID
@@ -887,8 +894,11 @@ func NewGameBoardWithConfig(creatorID string, config GameConfig) *GameBoard {
 		panic("TileCatalogID is required in GameConfig")
 	}
 
-	catalogInfo := MustGetTileCatalog(catalogID)
-	catalog := catalogInfo.Tiles
+	catalog, err := CatalogFor(config)
+	if err != nil {
+		panic(err)
+	}
+	config.Expansions = slices.Clone(config.Expansions) // the board's own copy
 
 	tileIDs := newDrawPile(catalog)
 	rand.Shuffle(len(tileIDs), func(i, j int) {
@@ -1885,8 +1895,8 @@ func (gb *GameBoard) NewGameStateDelta(actionType string) *GameStateDelta {
 
 // RebuildTileMap rebuilds the board's index of tiles by position from
 // Tiles. Call it after loading a GameBoard from JSON (and after setting
-// TileCatalog), before any other call: the index isn't saved, and without it
-// the board behaves as if it were empty.
+// TileCatalog from CatalogFor(b.Config)), before any other call: the index
+// isn't saved, and without it the board behaves as if it were empty.
 func (gb *GameBoard) RebuildTileMap() {
 	gb.tileMap = make(map[Coord]PlacedTile, len(gb.Tiles))
 	for _, pt := range gb.Tiles {
