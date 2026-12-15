@@ -23,7 +23,7 @@ func newBoardWithTestCatalog(t *testing.T, catalog map[string]Tile) *GameBoard {
 	// Create board manually with the custom catalog to ensure DrawPile is populated from it
 	board := &GameBoard{
 		State:          GameStateWaiting,
-		tileMap:        make(map[string]PlacedTile),
+		tileMap:        make(map[Coord]PlacedTile),
 		Tiles:          []PlacedTile{},
 		Meeples:        []*Meeple{},
 		Players:        make(map[string]*Player),
@@ -176,10 +176,10 @@ func TestRebuildTileMap(t *testing.T) {
 	tile := Tile{ID: "T1", Zones: []FeatureZone{{Type: FeatureCity, Edges: []EdgeSegment{NorthFull}}}}
 	_ = board.PlaceTile(Coord{0, 0}, tile)
 
-	board.tileMap = make(map[string]PlacedTile)
+	board.tileMap = make(map[Coord]PlacedTile)
 	board.RebuildTileMap()
 
-	key := CoordKey(Coord{0, 0})
+	key := Coord{0, 0}
 	assert.Contains(t, board.tileMap, key)
 	assert.Equal(t, "T1", board.tileMap[key].Tile.ID)
 }
