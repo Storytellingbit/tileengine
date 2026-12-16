@@ -2,6 +2,7 @@
 // tiles and prints the finished board and the scores.
 //
 //	go run ./examples/random -players 3 -seed 7
+//	go run ./examples/random -players 3 -seed 7 -expansions river
 package main
 
 import (
@@ -18,6 +19,7 @@ import (
 func main() {
 	players := flag.Int("players", 2, "number of players (2-5)")
 	seed := flag.Int64("seed", 1, "random seed")
+	expansions := flag.String("expansions", "", "comma-separated expansions to switch on, from: "+strings.Join(tileengine.GetAllExpansionIDs(), ", "))
 	flag.Parse()
 
 	names := []string{"Ada", "Grace", "Alan", "Hedy", "Katherine"}
@@ -27,7 +29,16 @@ func main() {
 	}
 
 	rng := rand.New(rand.NewSource(*seed))
-	b := tileengine.NewGameBoard("p0")
+	cfg := tileengine.DefaultGameConfig()
+	if *expansions != "" {
+		for _, id := range strings.Split(*expansions, ",") {
+			e, err := tileengine.GetExpansion(strings.TrimSpace(id))
+			must(err)
+			cfg.Expansions = append(cfg.Expansions, e.Ref())
+		}
+	}
+	b, err := tileengine.NewGame("p0", cfg)
+	must(err)
 	b.SetRNG(rand.New(rand.NewSource(*seed)))
 	for i := 0; i < *players; i++ {
 		must(b.AddPlayer(fmt.Sprintf("p%d", i), names[i]))
@@ -57,7 +68,8 @@ func main() {
 	printScores(b)
 }
 
-// printBoard draws one character per tile: M monastery, C city, + road, . field.
+// printBoard draws one character per tile: M monastery, C city, ~ river,
+// + road, . field.
 func printBoard(b *tileengine.GameBoard) {
 	minX, maxX, minY, maxY := 0, 0, 0, 0
 	at := map[tileengine.Coord]tileengine.Tile{}
@@ -90,6 +102,8 @@ func symbol(t tileengine.Tile, ok bool) string {
 		return "M"
 	case has[tileengine.FeatureCity]:
 		return "C"
+	case has[tileengine.FeatureRiver]:
+		return "~"
 	case has[tileengine.FeatureRoad]:
 		return "+"
 	}

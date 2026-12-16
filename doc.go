@@ -25,7 +25,9 @@
 //
 // An expansion is a registered set of extra tiles, and optionally rules
 // (ExpansionRules: setting up the deal, and limits on where tiles and
-// meeples may go), that a game switches on in GameConfig.Expansions. CatalogFor returns the tiles a game is played with,
-// the catalog plus its expansions; set GameBoard.TileCatalog from it after
-// loading a saved game, then call RebuildTileMap.
+// meeples may go), that a game switches on in GameConfig.Expansions. The
+// river expansion (RiverExpansion) is built in: 12 river tiles laid from a
+// spring before any other tile. CatalogFor returns the tiles a game is
+// played with, the catalog plus its expansions; set GameBoard.TileCatalog
+// from it after loading a saved game, then call RebuildTileMap.
 package tileengine

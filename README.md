@@ -29,6 +29,8 @@ go get github.com/lukio3/tileengine
   end, winners and ties. Every point value is a setting.
 - **Turns:** turn order, tile racks with optional lookahead (see more than one
   tile ahead), draw pile, end of game.
+- **Expansions:** extra tiles and rules a game can switch on, including the
+  river expansion. See [Expansions](#expansions).
 
 The feature names are only names. Call them whatever your game is about, and
 draw them however you like. Moon Tiles, a game built on tileengine, calls them
@@ -149,6 +151,34 @@ rules := tileengine.DefaultScoringRules()
 rules.RoadTile = 2
 cfg.Scoring = &rules
 ```
+
+## Expansions
+
+An expansion adds tiles, and sometimes rules, to a game that switches it on.
+A game that names no expansions plays exactly as before.
+
+```go
+cfg := tileengine.DefaultGameConfig()
+cfg.Expansions = []tileengine.ExpansionRef{tileengine.RiverExpansion().Ref()}
+b, err := tileengine.NewGame("ada", cfg) // error if an expansion isn't registered
+```
+
+One expansion comes built in: **the river expansion** (`"river"`), 12 tiles
+that are laid before any other.
+
+- `StartGame` puts the spring at (0,0) and the other river tiles on top of the
+  draw pile, in shuffled order, with the lake last.
+- A river tile must carry the river on from its open end, and the river can't
+  bend the same way twice in a row, even with straight tiles between the
+  bends. No other tile can be placed until the river is finished.
+- Meeples can go on a river tile's roads, cities, monastery and fields, but
+  not on the river, which never scores.
+- It works with a tile lookahead of 1 only, so `NewGame` refuses it with a
+  higher `TileLookahead`.
+
+To write your own, fill in an `Expansion` with its tiles and any
+`ExpansionRules` (a setup step, and limits on where tiles and meeples may go)
+and call `RegisterExpansion` at init time.
 
 ## Saving and loading
 
