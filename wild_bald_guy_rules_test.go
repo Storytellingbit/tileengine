@@ -310,3 +310,40 @@ func TestBaldGuyComesInAfterDragonJourney(t *testing.T) {
 		assert.NotNil(t, b.ValidMeeplePlacements, "order %v: meeple lists worked out after him", order)
 	}
 }
+
+// He can't be moved straight back to the city or road he just left, though
+// he can return later.
+func TestBaldGuyCantGoStraightBack(t *testing.T) {
+	b := wbgBoard(t)
+	putTile(b, Coord{0, 0}, testCityCap, "")        // city A
+	putTile(b, Coord{5, 5}, testRoadStraight, "")   // road R
+	putTile(b, Coord{9, 9}, testCityCap, "")        // city C
+	putTile(b, Coord{20, 20}, testRoadStraight, "") // somewhere for tiles to go
+	b.Meeples = append(b.Meeples,
+		&Meeple{PlayerID: "p1", Coord: Coord{0, 0}, ZoneIndex: 0, Active: true},
+		&Meeple{PlayerID: "p2", Coord: Coord{5, 5}, ZoneIndex: 0, Active: true},
+		&Meeple{PlayerID: "p1", Coord: Coord{9, 9}, ZoneIndex: 0, Active: true})
+	setBald(t, b, BaldGuyState{In: true, At: &MeepleSpot{Coord{0, 0}, 0}})
+
+	placeAs(t, b, "p1", Coord{21, 20}, testRoadStraight.ID, 0)
+	require.NoError(t, b.MoveBaldGuy("p1", spot(5, 5, 0)), "A to R")
+
+	placeAs(t, b, "p2", Coord{22, 20}, testRoadStraight.ID, 0)
+	moves := b.ValidBaldGuyMoves()
+	assert.NotContains(t, moves, spot(0, 0, 0), "not straight back to A")
+	assert.Contains(t, moves, spot(9, 9, 0))
+	assert.Error(t, b.MoveBaldGuy("p2", spot(0, 0, 0)))
+	require.NoError(t, b.MoveBaldGuy("p2", spot(9, 9, 0)), "R to C")
+
+	placeAs(t, b, "p1", Coord{23, 20}, testRoadStraight.ID, 0)
+	moves = b.ValidBaldGuyMoves()
+	assert.NotContains(t, moves, spot(5, 5, 0), "not straight back to R")
+	assert.Contains(t, moves, spot(0, 0, 0), "A is allowed again")
+
+	// Put on the board afresh, he may go anywhere open.
+	setBald(t, b, BaldGuyState{In: true, WaitsFor: "p1"})
+	placeAs(t, b, "p1", Coord{24, 20}, testRoadStraight.ID, 0)
+	require.Equal(t, PhaseBaldGuy, b.Turn.Phase)
+	require.NoError(t, b.PlaceBaldGuy("p1", spot(5, 5, 0)))
+	assert.Nil(t, bald(t, b).CameFrom)
+}
