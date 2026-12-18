@@ -2,6 +2,7 @@ package tileengine
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 )
 
@@ -23,6 +24,30 @@ type Expansion struct {
 	// Tiles are added to the base catalog when the expansion is on, keyed
 	// and counted like a catalog's.
 	Tiles map[string]Tile
+	// Rules are the expansion's own rules, if any.
+	Rules ExpansionRules
+}
+
+// ExpansionRules are the points where an expansion's rules join the game.
+// Each is optional. When a game has several expansions they run in the
+// order GameConfig.Expansions lists them, and the first error wins.
+type ExpansionRules struct {
+	// Deal runs once, in StartGame, after the turn order is drawn and
+	// before any tile is dealt to a rack. It may rearrange gb.DrawPile and
+	// put tiles on the board with PlaceStartTile. It must use no randomness
+	// beyond the order of the pile it is given, so that the same seed always
+	// gives the same game. If it returns an error, StartGame returns it and
+	// the game doesn't start, so check everything before changing anything.
+	Deal func(gb *GameBoard) error
+	// CanPlace says whether tile, already turned to its rotation, may go at
+	// coord once its edges match its neighbours. Return an error to refuse.
+	// The engine asks it for every legal-move list as well as for the
+	// placement itself, so the two always agree. It must not change the board.
+	CanPlace func(gb *GameBoard, coord Coord, tile Tile) error
+	// CanPlaceMeeple says whether playerID may put a meeple on zone
+	// zoneIndex of the tile at coord, once the core rules allow it. Return
+	// an error to refuse. It must not change the board.
+	CanPlaceMeeple func(gb *GameBoard, playerID string, coord Coord, zoneIndex int) error
 }
 
 // ExpansionRef switches one expansion on in a GameConfig.
@@ -171,4 +196,101 @@ func CatalogFor(cfg GameConfig) (map[string]Tile, error) {
 		}
 	}
 	return merged, nil
+}
+
+// expansionRules returns the rules of the expansions this game uses, or an
+// error if they can't be found (a saved game whose expansion is no longer
+// registered at the version it was played with).
+func (gb *GameBoard) expansionRules() ([]ExpansionRules, error) {
+	if len(gb.Config.Expansions) == 0 {
+		return nil, nil
+	}
+	expansions, err := gameExpansions(gb.Config)
+	if err != nil {
+		return nil, err
+	}
+	rules := make([]ExpansionRules, len(expansions))
+	for i, e := range expansions {
+		rules[i] = e.Rules
+	}
+	return rules, nil
+}
+
+// canPlace is fitsAt plus every expansion's CanPlace rule. Every placement
+// check and legal-move list goes through it.
+func (gb *GameBoard) canPlace(coord Coord, tile Tile) error {
+	if err := gb.fitsAt(coord, tile); err != nil {
+		return err
+	}
+	if len(gb.Config.Expansions) == 0 {
+		return nil
+	}
+	rules, err := gb.expansionRules()
+	if err != nil {
+		return err
+	}
+	for _, r := range rules {
+		if r.CanPlace == nil {
+			continue
+		}
+		if err := r.CanPlace(gb, coord, tile); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// expansionsAllowMeeple asks every expansion's CanPlaceMeeple rule.
+func (gb *GameBoard) expansionsAllowMeeple(playerID string, coord Coord, zoneIndex int) error {
+	if len(gb.Config.Expansions) == 0 {
+		return nil
+	}
+	rules, err := gb.expansionRules()
+	if err != nil {
+		return err
+	}
+	for _, r := range rules {
+		if r.CanPlaceMeeple == nil {
+			continue
+		}
+		if err := r.CanPlaceMeeple(gb, playerID, coord, zoneIndex); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// PlaceStartTile puts a tile from the draw pile on the board before the
+// game starts, owned by no one: a start tile. It is for an expansion's Deal
+// rule, or for a game that begins from a set position. tileID is the tile's
+// key in the draw pile, and one copy of it is taken out of the pile.
+// rotation is 0, 90, 180 or 270. The tile must fit where it goes, as any
+// tile must; on an empty board it can go anywhere.
+func (gb *GameBoard) PlaceStartTile(coord Coord, tileID string, rotation int) error {
+	if gb.State != GameStateWaiting {
+		return fmt.Errorf("start tiles go down before the game begins")
+	}
+	if rotation%90 != 0 || rotation < 0 || rotation >= 360 {
+		return fmt.Errorf("rotation must be 0, 90, 180 or 270, not %d", rotation)
+	}
+	at := slices.Index(gb.DrawPile, tileID)
+	if at == -1 {
+		return fmt.Errorf("tile %s is not in the draw pile", tileID)
+	}
+	tile, ok := gb.TileCatalog[tileID]
+	if !ok {
+		return fmt.Errorf("tile ID not found: %s", tileID)
+	}
+	if gb.tileMap == nil {
+		gb.RebuildTileMap()
+	}
+	tile = tile.Rotated(rotation)
+	if err := gb.fitsAt(coord, tile); err != nil {
+		return err
+	}
+	gb.DrawPile = slices.Delete(gb.DrawPile, at, at+1)
+	placed := PlacedTile{Coord: coord, Tile: tile}
+	gb.tileMap[coord] = placed
+	gb.Tiles = append(gb.Tiles, placed)
+	return nil
 }

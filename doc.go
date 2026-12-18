@@ -23,8 +23,9 @@
 // register your own with RegisterTileCatalog and name it in GameConfig.
 // Point values live in GameConfig.Scoring.
 //
-// An expansion is a registered set of extra tiles that a game switches on in
-// GameConfig.Expansions. CatalogFor returns the tiles a game is played with,
+// An expansion is a registered set of extra tiles, and optionally rules
+// (ExpansionRules: setting up the deal, and limits on where tiles and
+// meeples may go), that a game switches on in GameConfig.Expansions. CatalogFor returns the tiles a game is played with,
 // the catalog plus its expansions; set GameBoard.TileCatalog from it after
 // loading a saved game, then call RebuildTileMap.
 package tileengine

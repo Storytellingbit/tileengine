@@ -1206,8 +1206,12 @@ func zoneKey(coord Coord, zoneIndex int) string {
 	return strconv.Itoa(zoneIndex) + "@" + CoordKey(coord)
 }
 
+// CanPlaceTileAt reports whether tile, already turned to its rotation, may
+// be placed at coord now: its edges must match its neighbours, it must
+// touch the board (unless the board is empty), every expansion's CanPlace
+// rule must allow it, and it must be a place phase.
 func (gb *GameBoard) CanPlaceTileAt(coord Coord, tile Tile) error {
-	if err := gb.fitsAt(coord, tile); err != nil {
+	if err := gb.canPlace(coord, tile); err != nil {
 		return err
 	}
 	if gb.Turn.Phase != PhasePlace {
@@ -1466,7 +1470,7 @@ func (gb *GameBoard) CanPlaceMeepleAt(playerID string, coord Coord, zoneIndex in
 		}
 	}
 
-	return nil
+	return gb.expansionsAllowMeeple(playerID, coord, zoneIndex)
 }
 
 // AreAllTileRacksEmpty checks if all players have empty tile racks
@@ -1905,7 +1909,8 @@ func (gb *GameBoard) RebuildTileMap() {
 }
 
 // SetRNG sets the random number generator for this board. StartGame uses
-// it for the turn order. Call it before StartGame: if the draw pile is still
+// it for the turn order (expansions' Deal rules use only the pile's order,
+// so they need no random source of their own). Call it before StartGame: if the draw pile is still
 // exactly as NewGameBoard dealt it, SetRNG also shuffles it again with rng,
 // so the same seed always gives the same game. A pile you have changed or
 // arranged yourself is never reshuffled. If nil, the global rand is used.
@@ -1926,12 +1931,18 @@ func (gb *GameBoard) SetRNG(rng *rand.Rand) {
 	gb.dealtPile = slices.Clone(pile)
 }
 
+// StartGame draws the turn order, lets each expansion's Deal rule set up
+// the board and pile, deals every rack and starts the first turn.
 func (gb *GameBoard) StartGame() error {
 	if gb.State != GameStateWaiting {
 		return fmt.Errorf("game has already started")
 	}
 	if len(gb.Players) < 2 {
 		return fmt.Errorf("a game must have at least 2 players to begin")
+	}
+	rules, err := gb.expansionRules()
+	if err != nil {
+		return err
 	}
 
 	// Randomize starting player and turn order
@@ -1947,6 +1958,17 @@ func (gb *GameBoard) StartGame() error {
 	}
 	gb.Index = 0
 	gb.Turn.PlayerID = gb.Order[0]
+
+	// Expansions set up their part of the board and pile before anyone is
+	// dealt a tile.
+	for _, r := range rules {
+		if r.Deal == nil {
+			continue
+		}
+		if err := r.Deal(gb); err != nil {
+			return err
+		}
+	}
 
 	gb.State = GameStatePlaying
 	gb.PopulateTileRacks()
@@ -2670,13 +2692,14 @@ func (gb *GameBoard) GetEmptyAdjacentPositions() []Coord {
 	return result
 }
 
-// CanPlaceTileAtIgnorePhase checks if a tile can be placed at a coordinate, ignoring phase checks
-// This is used for calculating valid placements without the turn phase restriction
+// CanPlaceTileAtIgnorePhase is CanPlaceTileAt without the phase check: the
+// board rules and every expansion's CanPlace rule.
 func (gb *GameBoard) CanPlaceTileAtIgnorePhase(coord Coord, tile Tile) error {
-	return gb.fitsAt(coord, tile)
+	return gb.canPlace(coord, tile)
 }
 
-// GetValidPlacementsForTile calculates all valid placement positions and rotations for a specific tile
+// GetValidPlacementsForTile lists every position and rotation where tile
+// may go, by the same rules as CanPlaceTileAt (expansion rules included).
 func (gb *GameBoard) GetValidPlacementsForTile(tile Tile) []ValidPlacement {
 	emptyPositions := gb.GetEmptyAdjacentPositions()
 	validPlacements := []ValidPlacement{}
@@ -2694,7 +2717,7 @@ func (gb *GameBoard) GetValidPlacementsForTile(tile Tile) []ValidPlacement {
 
 		// Test all 4 rotations
 		for i, rotation := range rotations {
-			if err := gb.fitsAt(coord, rotated[i]); err == nil {
+			if err := gb.canPlace(coord, rotated[i]); err == nil {
 				validRotations = append(validRotations, rotation)
 			}
 		}
@@ -2812,7 +2835,7 @@ func (gb *GameBoard) GetValidMeeplePlacementsForPlayer() []int {
 			}
 		}
 
-		if !hasFeatureMeeple {
+		if !hasFeatureMeeple && gb.expansionsAllowMeeple(gb.Turn.PlayerID, last, zoneIndex) == nil {
 			validZones = append(validZones, zoneIndex)
 		}
 	}
@@ -2837,7 +2860,7 @@ func (gb *GameBoard) CanAnyPlayerMove() bool {
 			rotated := [4]Tile{tile, tile.Rotated(90), tile.Rotated(180), tile.Rotated(270)}
 			for _, coord := range emptyPositions {
 				for _, rt := range rotated {
-					if err := gb.fitsAt(coord, rt); err == nil {
+					if err := gb.canPlace(coord, rt); err == nil {
 						return true
 					}
 				}
