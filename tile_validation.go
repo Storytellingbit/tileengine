@@ -21,7 +21,7 @@ func ValidateTileCatalog(catalog map[string]Tile, catalogName string) error {
 		// Validate each zone
 		for i, zone := range tile.Zones {
 			// Rule 3: Zone should have a valid feature type
-			validTypes := []Feature{FeatureCity, FeatureRoad, FeatureField, FeatureMonastery, FeatureBlank}
+			validTypes := []Feature{FeatureCity, FeatureRoad, FeatureField, FeatureMonastery, FeatureBlank, FeatureRiver}
 			isValidType := false
 			for _, vt := range validTypes {
 				if zone.Type == vt {
@@ -31,6 +31,14 @@ func ValidateTileCatalog(catalog map[string]Tile, catalogName string) error {
 			}
 			if !isValidType {
 				return fmt.Errorf("catalog '%s': tile '%s' zone %d has invalid feature type: %s", catalogName, tileID, i, zone.Type)
+			}
+
+			// Rule 10: A river runs through the middle of a side: it touches
+			// only Mid segments, on one side (a spring or lake) or two.
+			if zone.Type == FeatureRiver {
+				if err := validateRiverZone(zone); err != nil {
+					return fmt.Errorf("catalog '%s': tile '%s' zone %d: %v", catalogName, tileID, i, err)
+				}
 			}
 
 			// Rule 4: Coordinates should be reasonable (0-100)
@@ -119,6 +127,27 @@ func ValidateTileEdgeCoverage(tile Tile, catalogName, tileID string) error {
 		if !edgeCovered {
 			return fmt.Errorf("catalog '%s': tile '%s' %s edge is not fully covered", catalogName, tileID, edgeName)
 		}
+	}
+	return nil
+}
+
+// validateRiverZone checks the shape of one river zone.
+func validateRiverZone(zone FeatureZone) error {
+	if zone.Center {
+		return fmt.Errorf("a river can't be a centre zone")
+	}
+	if len(zone.Edges) < 1 || len(zone.Edges) > 2 {
+		return fmt.Errorf("a river must touch 1 or 2 sides, not %d", len(zone.Edges))
+	}
+	for _, seg := range zone.Edges {
+		switch seg {
+		case NorthMid, EastMid, SouthMid, WestMid:
+		default:
+			return fmt.Errorf("a river must leave a side through its middle segment, not %s", seg)
+		}
+	}
+	if len(zone.Edges) == 2 && zone.Edges[0] == zone.Edges[1] {
+		return fmt.Errorf("a river can't touch %s twice", zone.Edges[0])
 	}
 	return nil
 }

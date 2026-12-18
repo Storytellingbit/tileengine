@@ -1,6 +1,8 @@
 // Package tileengine is a rules engine for tile-laying games: players take turns
 // placing square tiles so their edges match, claim the features the tiles
 // build (cities, roads, monasteries, fields) with meeples, and score them.
+// A river (FeatureRiver) can also run across tiles; it splits fields and is
+// never claimed or scored.
 //
 // The engine holds the rules and the board and nothing else: no network, no
 // storage, no graphics. Everything in a GameBoard serialises to JSON, so you

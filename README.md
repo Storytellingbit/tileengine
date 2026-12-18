@@ -19,7 +19,9 @@ go get github.com/lukio3/tileengine
   rotations, every legal spot for the tile in hand, and swapping a tile that
   fits nowhere.
 - **Features:** cities, roads, monasteries and fields, traced across any number
-  of tiles. A field can be split by a road, and a city can carry shields.
+  of tiles. A field can be split by a road, and a city can carry shields. A
+  river can run across tiles too: it splits fields the way a road does, never
+  scores and can't be claimed.
 - **Meeples:** one per feature (you can't claim a feature someone already
   holds), majority wins when features merge, and they come back when a feature
   is scored.
