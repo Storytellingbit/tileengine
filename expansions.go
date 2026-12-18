@@ -24,6 +24,9 @@ type Expansion struct {
 	// Tiles are added to the base catalog when the expansion is on, keyed
 	// and counted like a catalog's.
 	Tiles map[string]Tile
+	// MaxTileLookahead, if above 0, is the largest GameConfig.TileLookahead
+	// the expansion works with; NewGame refuses a game that asks for more.
+	MaxTileLookahead int
 	// Rules are the expansion's own rules, if any.
 	Rules ExpansionRules
 }
@@ -135,6 +138,9 @@ func gameExpansions(cfg GameConfig) ([]*Expansion, error) {
 		}
 		if ref.Version != e.Version {
 			return nil, fmt.Errorf("expansion '%s': game asks for version %d, but version %d is registered", ref.ID, ref.Version, e.Version)
+		}
+		if e.MaxTileLookahead > 0 && cfg.TileLookahead > e.MaxTileLookahead {
+			return nil, fmt.Errorf("expansion '%s' works with a TileLookahead of %d at most, not %d", ref.ID, e.MaxTileLookahead, cfg.TileLookahead)
 		}
 		out = append(out, e)
 	}
