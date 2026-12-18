@@ -22,3 +22,5 @@ jobs:
       - run: go test -race ./...
       - name: Example plays a full game
         run: go run ./examples/random -players 4 -seed 3
+      - name: Example plays a full game with the river
+        run: go run ./examples/random -players 4 -seed 3 -expansions river
